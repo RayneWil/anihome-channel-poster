@@ -1,8 +1,11 @@
+import asyncio
 import json
 import os
 from pathlib import Path
 import sys
+import tempfile
 import unittest
+from unittest.mock import AsyncMock, patch
 
 PROJECT_ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(PROJECT_ROOT))
@@ -136,6 +139,90 @@ class FormatterTests(unittest.TestCase):
         out = truncate_telegram_html(long_html, max_len=1024)
         self.assertLessEqual(len(out), 1024)
         self.assertTrue(out.endswith("...</b>"))
+
+
+class ButtonAndWatcherTests(unittest.TestCase):
+    def _make_store(self, tmp_dir: str):
+        import storage
+
+        self._orig_settings_file = storage.SETTINGS_FILE
+        self._orig_mongo_uri = config.MONGO_URI
+        storage.SETTINGS_FILE = Path(tmp_dir) / "settings.json"
+        config.MONGO_URI = ""
+        return storage.SettingsStore(), storage
+
+    def test_button_color_rotates_every_post(self) -> None:
+        from publisher import build_watch_keyboard
+
+        with tempfile.TemporaryDirectory() as tmp:
+            store, storage = self._make_store(tmp)
+            try:
+                styles = [store.next_button_style() for _ in range(4)]
+                self.assertEqual(styles, ["primary", "success", "danger", "primary"])
+                kb = build_watch_keyboard("Watch Now", "https://anime.anihome.org/hin/anime/test", styles[1])
+                self.assertEqual(kb.inline_keyboard[0][0].style, "success")
+            finally:
+                storage.SETTINGS_FILE = self._orig_settings_file
+                config.MONGO_URI = self._orig_mongo_uri
+
+    def test_watchlist_crud_and_auto_post(self) -> None:
+        import watcher
+
+        with tempfile.TemporaryDirectory() as tmp:
+            store, storage = self._make_store(tmp)
+            try:
+                store.set_channel_ids(["-1001234567890"])
+                added = store.upsert_watch_item(
+                    {
+                        "key": "hin:black-clover-season-2-hindi-subbed",
+                        "url": "https://anime.anihome.org/hin/anime/black-clover-season-2-hindi-subbed",
+                        "title": "Black Clover",
+                        "last_season": 2,
+                        "last_episode": 9,
+                    }
+                )
+                self.assertTrue(added)
+
+                new_info = AnimeInfo(
+                    title="Black Clover",
+                    season=2,
+                    episode=10,
+                    episodes_range="01 - 10",
+                    total_episodes=10,
+                    poster_url="https://example.com/bc.jpg",
+                    genres=["Action"],
+                    year="2026",
+                    status="Airing",
+                    rating="8.8",
+                    language="Hindi Subbed",
+                    release_season="Fall",
+                    page_url="https://anime.anihome.org/hin/anime/black-clover-season-2-hindi-subbed",
+                )
+                self.assertTrue(watcher.is_newer_episode(new_info, 2, 9))
+                self.assertFalse(watcher.is_newer_episode(new_info, 2, 10))
+
+                mock_bot = AsyncMock()
+                mock_bot.send_photo = AsyncMock()
+                mock_bot.send_message = AsyncMock()
+
+                async def _run_checks():
+                    with patch.object(watcher, "fetch_anime_info", AsyncMock(return_value=new_info)):
+                        res1 = await watcher.check_watchlist_once(mock_bot, store, notify_owner=False)
+                        self.assertEqual(len(res1["posted"]), 1)
+                        self.assertEqual(store.watched_anime[0]["last_episode"], 10)
+
+                        # Second run with same episode must NOT double-post
+                        res2 = await watcher.check_watchlist_once(mock_bot, store, notify_owner=False)
+                        self.assertEqual(len(res2["posted"]), 0)
+
+                asyncio.run(_run_checks())
+
+                removed = store.remove_watch_item("1")
+                self.assertIsNotNone(removed)
+                self.assertEqual(len(store.watched_anime), 0)
+            finally:
+                storage.SETTINGS_FILE = self._orig_settings_file
+                config.MONGO_URI = self._orig_mongo_uri
 
 
 if __name__ == "__main__":

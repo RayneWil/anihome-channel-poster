@@ -19,5 +19,7 @@ services:
         value: "true"
       - key: ANIHOME_API_BASE
         value: https://anihome.onrender.com
+      - key: WATCH_INTERVAL_SECONDS
+        value: "300"
       - key: MONGO_URI
         sync: false

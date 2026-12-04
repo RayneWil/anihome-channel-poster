@@ -8,14 +8,15 @@ Built for **Render** free-tier deployment out of the box (includes an HTTP `/hea
 
 ## Features
 
-- **Automatic AniHome Metadata Detection**: Queries the AniHome backend API with SEO HTML prerender fallback to extract Title, Season, Latest Episode, Episode Range, Poster, Genres, Year, Status, Rating, and Language.
+- **Automatic AniHome Metadata Detection**: Queries the AniHome backend API with SEO HTML prerender fallback to extract Title, Season (automatically pulling season numbers out of titles like `Black Clover Season 2`), Latest Episode, Episode Range, Poster, Genres, Year, Status, Rating, and Language.
+- **Auto-Post Episode Watcher (`/watch`)**: Register any AniHome anime URL and the bot checks AniHome periodically (default every 5 minutes) and automatically posts to your channel whenever a new episode releases!
+- **Rotating Colored Watch Button**: Automatically cycles Telegram inline button colors (`primary` Blue → `success` Green → `danger` Red) on every post so no two consecutive posts have the same button color.
 - **Custom Caption Engine (`/set`)**: Set any HTML caption template directly from Telegram (including replying `/set` to an existing formatted message) or via `CAPTION_TEMPLATE` in Render environment variables.
-- **Inline Watch Button**: Automatically attaches a **`Watch Now`** button linking directly to the submitted AniHome page (customizable via `/setbutton` or `BUTTON_TEXT`).
 - **Owner-Only Access**: Strictly restricted to your `OWNER_ID`.
 - **Optional Episode/Season Override**: Auto-detects the latest season/episode by default, or lets you specify `<url> S02E05`, `<url> ep 5`, or `?season=2&ep=5`.
 - **Direct Post or Preview Mode**: Posts directly to your channel by default; switch anytime with `/mode` or `/preview <url>`.
 - **Reliable Poster Delivery**: Uploads via URL first and automatically falls back to direct byte upload if Telegram fails to fetch the remote image.
-- **Render-Ready**: Runs an embedded HTTP health endpoint on `0.0.0.0:$PORT` alongside Telegram polling.
+- **Render-Ready**: Runs an embedded HTTP health endpoint on `0.0.0.0:$PORT` alongside Telegram polling. *(Tip: On Render free tier, ping `/health` every 5–10 minutes with UptimeRobot and set `MONGO_URI` so your watchlist stays awake and persistent 24/7.)*
 
 ---
 
@@ -41,8 +42,13 @@ Built for **Render** free-tier deployment out of the box (includes an HTTP `/hea
 
 | Command | Description |
 | :--- | :--- |
-| `/start` | Show bot status, active channel, mode, and commands |
+| `/start` | Show bot status, active channel, mode, watchlist count, and commands |
 | `/help` | Usage guide and episode/season override examples |
+| `/watch <url>` | Add an anime to the Auto-Post Watchlist for automatic new-episode posts |
+| `/watchlist` | List all currently watched anime and their latest posted episode |
+| `/unwatch <num\|name>` | Remove an anime from the Auto-Post Watchlist |
+| `/checknow` | Immediately check all watched anime for new episodes |
+| `/interval <seconds>` | Set watcher polling interval (minimum 60s, default 300s) |
 | `/set <template>` | Set a custom HTML caption template (or reply `/set` to any message) |
 | `/template` | View current caption template and all placeholders |
 | `/resettemplate` | Reset caption template back to default |

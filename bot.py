@@ -1,6 +1,7 @@
 import asyncio
 import html
 import logging
+from typing import Optional
 import uuid
 
 from telegram import InlineKeyboardButton, InlineKeyboardMarkup, Update
@@ -38,6 +39,14 @@ logger = logging.getLogger(__name__)
 PENDING_POSTS: dict[str, dict[str, str]] = {}
 PENDING_WATCH_POSTS: dict[str, AnimeInfo] = {}
 
+INTERVAL_PRESETS: tuple[tuple[str, int], ...] = (
+    ("1 min", 60),
+    ("3 min", 180),
+    ("5 min", 300),
+    ("10 min", 600),
+    ("15 min", 900),
+)
+
 
 def is_owner(update: Update) -> bool:
     """Allows access strictly to configured OWNER_ID(s)."""
@@ -59,76 +68,162 @@ async def _reject_if_not_owner(update: Update) -> bool:
     return True
 
 
-async def cmd_start(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
-    if await _reject_if_not_owner(update):
-        return
-    store: SettingsStore = context.bot_data["store"]
+def _clear_pending_action(context: ContextTypes.DEFAULT_TYPE) -> None:
+    if context.user_data is not None:
+        context.user_data.pop("pending_action", None)
+
+
+def build_main_menu_text(store: SettingsStore) -> str:
     channels = ", ".join(store.channel_ids) if store.channel_ids else "Not configured"
     mode_label = "Auto-Post (Instant)" if store.auto_post else "Preview & Confirm"
     next_color = STYLE_LABELS.get(store.peek_button_style(), "Blue")
     watch_count = len(store.watched_anime)
-    text = (
+    return (
         "⚡ <b>AniHome Channel Poster Bot</b>\n\n"
-        "Send any <b>anihome.org</b> anime page link to post it right away, or use "
-        "<b>/watch &lt;url&gt;</b> to automatically post whenever a new episode arrives!\n\n"
+        "Use the buttons below to manage everything without typing commands, "
+        "or paste any <b>anihome.org</b> link directly anytime.\n\n"
         f"📢 <b>Channel(s):</b> <code>{html.escape(channels)}</code>\n"
-        f"🔘 <b>Button Text:</b> <code>{html.escape(store.button_text)}</code> (Next color: <b>{next_color}</b>)\n"
+        f"🔘 <b>Button:</b> <code>{html.escape(store.button_text)}</code> (Next color: <b>{next_color}</b>)\n"
         f"🔄 <b>Post Mode:</b> <code>{mode_label}</code>\n"
-        f"👀 <b>Auto-Watchlist:</b> <code>{watch_count}</code> anime (every <code>{store.watch_interval}s</code>)\n\n"
-        "<b>Auto-Post Watcher Commands:</b>\n"
-        "• /watch <code>&lt;url&gt;</code> — Watch anime &amp; auto-post new episodes\n"
-        "• /watchlist — View all watched anime\n"
-        "• /unwatch <code>&lt;number|name&gt;</code> — Stop watching an anime\n"
-        "• /checknow — Check all watched anime right now\n"
-        "• /interval <code>&lt;seconds&gt;</code> — Change check interval (min 60s)\n\n"
-        "<b>Caption &amp; Channel Commands:</b>\n"
-        "• /set <code>&lt;template&gt;</code> — Set custom HTML caption (or reply /set to a message)\n"
-        "• /template — View current caption template &amp; placeholders\n"
-        "• /resettemplate — Reset caption to default\n"
-        "• /setbutton <code>&lt;text&gt;</code> — Set inline button text\n"
-        "• /setchannel <code>&lt;id&gt;</code> — Set target channel ID(s)\n"
-        "• /mode — Toggle Auto-Post vs Preview mode\n"
-        "• /preview <code>&lt;url&gt;</code> — Preview without posting immediately\n"
-        "• /help — Show help &amp; episode override tips"
+        f"👀 <b>Watchlist:</b> <code>{watch_count}</code> anime (every <code>{store.watch_interval}s</code>)"
     )
-    await update.effective_message.reply_text(text, parse_mode=ParseMode.HTML)
+
+
+def build_main_menu_keyboard(store: SettingsStore) -> InlineKeyboardMarkup:
+    mode_btn_label = "⚙️ Mode: Auto-Post" if store.auto_post else "⚙️ Mode: Preview"
+    watch_count = len(store.watched_anime)
+    return InlineKeyboardMarkup(
+        [
+            [
+                InlineKeyboardButton("📤 Post Anime Link", callback_data="menu:post", style="primary"),
+                InlineKeyboardButton("👀 Watch New Anime", callback_data="menu:watch", style="success"),
+            ],
+            [
+                InlineKeyboardButton(f"📋 Watchlist ({watch_count})", callback_data="menu:watchlist"),
+                InlineKeyboardButton("🔄 Check Now", callback_data="menu:checknow"),
+            ],
+            [
+                InlineKeyboardButton("📝 Set Caption", callback_data="menu:setcaption"),
+                InlineKeyboardButton("👁 View Template", callback_data="menu:template"),
+            ],
+            [
+                InlineKeyboardButton("🔘 Button Text", callback_data="menu:setbutton"),
+                InlineKeyboardButton("📢 Channel ID", callback_data="menu:setchannel"),
+            ],
+            [
+                InlineKeyboardButton(mode_btn_label, callback_data="menu:togglemode"),
+                InlineKeyboardButton(f"⏱ Interval ({store.watch_interval}s)", callback_data="menu:setinterval"),
+            ],
+            [
+                InlineKeyboardButton("❓ Help & Placeholders", callback_data="menu:help"),
+            ],
+        ]
+    )
+
+
+def _back_home_keyboard(extra_rows: Optional[list[list[InlineKeyboardButton]]] = None) -> InlineKeyboardMarkup:
+    rows = list(extra_rows) if extra_rows else []
+    rows.append([InlineKeyboardButton("⬅️ Main Menu", callback_data="menu:home")])
+    return InlineKeyboardMarkup(rows)
+
+
+def _build_watchlist_view(store: SettingsStore) -> tuple[str, InlineKeyboardMarkup]:
+    items = store.watched_anime
+    if not items:
+        text = (
+            "📭 <b>Auto-Post Watchlist is Empty</b>\n\n"
+            "Tap <b>👀 Watch New Anime</b> below and send an <code>anihome.org</code> link "
+            "to automatically post future episodes to your channel."
+        )
+        kb = _back_home_keyboard(
+            [[InlineKeyboardButton("👀 Watch New Anime", callback_data="menu:watch", style="success")]]
+        )
+        return text, kb
+
+    lines = [f"👀 <b>Auto-Post Watchlist ({len(items)})</b> · Every <code>{store.watch_interval}s</code>\n"]
+    rows: list[list[InlineKeyboardButton]] = []
+    for idx, item in enumerate(items, start=1):
+        raw_title = str(item.get("title") or item.get("key") or "Anime")
+        season = int(item.get("last_season") or 1)
+        ep = int(item.get("last_episode") or 0)
+        checked = html.escape(str(item.get("last_checked_at") or "Never"))
+        lines.append(f"{idx}. <b>{html.escape(raw_title)}</b> — <code>S{season:02d}E{ep:02d}</code> (checked: {checked})")
+        short_name = raw_title if len(raw_title) <= 22 else raw_title[:20] + "…"
+        rows.append(
+            [InlineKeyboardButton(f"🗑 Remove #{idx}: {short_name}", callback_data=f"unwatch:{idx}", style="danger")]
+        )
+
+    rows.append(
+        [
+            InlineKeyboardButton("👀 Add Anime", callback_data="menu:watch", style="success"),
+            InlineKeyboardButton("🔄 Check Now", callback_data="menu:checknow", style="primary"),
+        ]
+    )
+    return "\n".join(lines), _back_home_keyboard(rows)
+
+
+async def cmd_start(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    if await _reject_if_not_owner(update):
+        return
+    _clear_pending_action(context)
+    store: SettingsStore = context.bot_data["store"]
+    await update.effective_message.reply_text(
+        build_main_menu_text(store),
+        parse_mode=ParseMode.HTML,
+        reply_markup=build_main_menu_keyboard(store),
+    )
 
 
 async def cmd_help(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     if await _reject_if_not_owner(update):
         return
-    text = (
+    _clear_pending_action(context)
+    await update.effective_message.reply_text(
+        _help_text(),
+        parse_mode=ParseMode.HTML,
+        reply_markup=_back_home_keyboard(),
+    )
+
+
+def _help_text() -> str:
+    return (
         "📖 <b>How to Use</b>\n\n"
-        "1️⃣ <b>Instant Post:</b> Paste any <code>anihome.org</code> anime link:\n"
+        "1️⃣ <b>Instant Post:</b> Tap <b>📤 Post Anime Link</b> or paste any <code>anihome.org</code> link:\n"
         "<code>https://anime.anihome.org/hin/anime/...</code>\n\n"
         "2️⃣ <b>Auto-Post New Episodes:</b>\n"
-        "Send <code>/watch &lt;url&gt;</code> — whenever a new episode comes on AniHome, "
-        "the bot automatically posts it to your channel with your caption and a rotating colored button.\n\n"
+        "Tap <b>👀 Watch New Anime</b> (or send <code>/watch &lt;url&gt;</code>) — whenever a new episode comes on AniHome, "
+        "the bot automatically posts it with your caption and a rotating colored button.\n\n"
         "3️⃣ <b>Optional Episode / Season Override:</b>\n"
-        "• <code>&lt;url&gt; S02E05</code>\n"
-        "• <code>&lt;url&gt; ep 5</code>\n"
-        "• <code>&lt;url&gt;?season=2&amp;ep=5</code>\n\n"
-        "4️⃣ <b>Custom Caption:</b>\n"
-        "Use <code>/set</code> followed by your template, or reply <code>/set</code> to any formatted message.\n\n"
+        "• <code>&lt;url&gt; S02E05</code> · <code>&lt;url&gt; ep 5</code> · <code>&lt;url&gt;?season=2&amp;ep=5</code>\n\n"
         f"{TEMPLATE_HELP}"
     )
-    await update.effective_message.reply_text(text, parse_mode=ParseMode.HTML)
 
 
 async def cmd_template(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     if await _reject_if_not_owner(update):
         return
+    _clear_pending_action(context)
     store: SettingsStore = context.bot_data["store"]
     escaped = html.escape(store.caption_template)
+    kb = _back_home_keyboard(
+        [
+            [
+                InlineKeyboardButton("📝 Change Caption", callback_data="menu:setcaption", style="primary"),
+                InlineKeyboardButton("🔄 Reset Default", callback_data="menu:resetcaption"),
+            ]
+        ]
+    )
     await update.effective_message.reply_text(
         f"📋 <b>Current Caption Template:</b>\n<pre>{escaped}</pre>\n\n{TEMPLATE_HELP}",
         parse_mode=ParseMode.HTML,
+        reply_markup=kb,
     )
 
 
 async def cmd_set(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     if await _reject_if_not_owner(update):
         return
+    _clear_pending_action(context)
     store: SettingsStore = context.bot_data["store"]
     msg = update.effective_message
     new_template = ""
@@ -143,10 +238,13 @@ async def cmd_set(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
             new_template = parts[1].strip()
 
     if not new_template:
+        if context.user_data is not None:
+            context.user_data["pending_action"] = "setcaption"
+        kb = _back_home_keyboard([[InlineKeyboardButton("🔄 Reset Default", callback_data="menu:resetcaption")]])
         await msg.reply_text(
-            "Usage: Send <code>/set &lt;your caption template&gt;</code> or reply <code>/set</code> to a message.\n"
-            "Send /template to see all available placeholders.",
+            "📝 Send your new HTML caption template now (or reply <code>/set</code> to any formatted message).",
             parse_mode=ParseMode.HTML,
+            reply_markup=kb,
         )
         return
 
@@ -154,51 +252,62 @@ async def cmd_set(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     await msg.reply_text(
         f"✅ Caption template updated!\n\n<pre>{html.escape(new_template)}</pre>",
         parse_mode=ParseMode.HTML,
+        reply_markup=_back_home_keyboard(),
     )
 
 
 async def cmd_reset_template(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     if await _reject_if_not_owner(update):
         return
+    _clear_pending_action(context)
     store: SettingsStore = context.bot_data["store"]
     tpl = store.reset_caption_template()
     await update.effective_message.reply_text(
         f"🔄 Reset caption template to default:\n<pre>{html.escape(tpl)}</pre>",
         parse_mode=ParseMode.HTML,
+        reply_markup=_back_home_keyboard(),
     )
 
 
 async def cmd_set_button(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     if await _reject_if_not_owner(update):
         return
+    _clear_pending_action(context)
     store: SettingsStore = context.bot_data["store"]
     text = " ".join(context.args).strip()
     if not text:
+        if context.user_data is not None:
+            context.user_data["pending_action"] = "setbutton"
         await update.effective_message.reply_text(
             f"Current button text: <code>{html.escape(store.button_text)}</code>\n"
-            "Button color rotates automatically on every post (Blue → Green → Red).\n"
-            "Usage: <code>/setbutton Watch Now</code>",
+            "Send the new button text now (button color rotates automatically on every post: Blue → Green → Red).",
             parse_mode=ParseMode.HTML,
+            reply_markup=_back_home_keyboard(),
         )
         return
     store.set_button_text(text)
     await update.effective_message.reply_text(
         f"✅ Button text updated to: <code>{html.escape(text)}</code>",
         parse_mode=ParseMode.HTML,
+        reply_markup=_back_home_keyboard(),
     )
 
 
 async def cmd_set_channel(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     if await _reject_if_not_owner(update):
         return
+    _clear_pending_action(context)
     store: SettingsStore = context.bot_data["store"]
     raw = " ".join(context.args).strip()
     if not raw:
         current = ", ".join(store.channel_ids) if store.channel_ids else "Not set"
+        if context.user_data is not None:
+            context.user_data["pending_action"] = "setchannel"
         await update.effective_message.reply_text(
             f"Current channel(s): <code>{html.escape(current)}</code>\n"
-            "Usage: <code>/setchannel -1001234567890</code> (or multiple separated by spaces)",
+            "Send the target channel ID (e.g. <code>-1001234567890</code> or <code>@channel</code>) now.",
             parse_mode=ParseMode.HTML,
+            reply_markup=_back_home_keyboard(),
         )
         return
 
@@ -207,32 +316,33 @@ async def cmd_set_channel(update: Update, context: ContextTypes.DEFAULT_TYPE) ->
     await update.effective_message.reply_text(
         f"✅ Target channel(s) updated: <code>{html.escape(', '.join(channels))}</code>",
         parse_mode=ParseMode.HTML,
+        reply_markup=_back_home_keyboard(),
     )
 
 
 async def cmd_mode(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     if await _reject_if_not_owner(update):
         return
+    _clear_pending_action(context)
     store: SettingsStore = context.bot_data["store"]
     new_auto = store.toggle_auto_post()
     label = "Auto-Post (posts directly to channel)" if new_auto else "Preview & Confirm (asks before posting)"
     await update.effective_message.reply_text(
         f"🔄 Mode switched to: <b>{label}</b>",
         parse_mode=ParseMode.HTML,
+        reply_markup=_back_home_keyboard(),
     )
 
 
-async def cmd_watch(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
-    if await _reject_if_not_owner(update):
-        return
+async def _add_to_watchlist(update: Update, context: ContextTypes.DEFAULT_TYPE, raw_text: str) -> None:
     store: SettingsStore = context.bot_data["store"]
     msg = update.effective_message
-    raw_text = " ".join(context.args).strip()
     url = extract_anihome_url(raw_text)
     if not url:
         await msg.reply_text(
-            "Usage: <code>/watch https://anime.anihome.org/hin/anime/...</code>",
+            "❌ Please send a valid <code>anihome.org</code> anime link.",
             parse_mode=ParseMode.HTML,
+            reply_markup=_back_home_keyboard(),
         )
         return
 
@@ -241,7 +351,7 @@ async def cmd_watch(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
         info = await fetch_anime_info(url)
     except Exception as exc:
         logger.exception("Failed adding watch item %s", url)
-        await status_msg.edit_text(f"❌ Failed to fetch anime details: {exc}")
+        await status_msg.edit_text(f"❌ Failed to fetch anime details: {exc}", reply_markup=_back_home_keyboard())
         return
 
     lang, slug, _ = parse_anihome_path(url)
@@ -270,71 +380,65 @@ async def cmd_watch(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
         f"⏱ <b>Check Interval:</b> Every <code>{store.watch_interval}s</code>\n\n"
         f"Whenever Episode {info.episode + 1}+ appears on AniHome, I will automatically post it to your channel."
     )
-    keyboard = InlineKeyboardMarkup(
-        [[InlineKeyboardButton(text="📤 Post Current Ep Now", callback_data=f"watchpost:{token}")]]
+    keyboard = _back_home_keyboard(
+        [[InlineKeyboardButton(text="📤 Post Current Ep Now", callback_data=f"watchpost:{token}", style="primary")]]
     )
     await status_msg.edit_text(text, parse_mode=ParseMode.HTML, reply_markup=keyboard)
+
+
+async def cmd_watch(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    if await _reject_if_not_owner(update):
+        return
+    _clear_pending_action(context)
+    raw_text = " ".join(context.args).strip()
+    if not raw_text:
+        if context.user_data is not None:
+            context.user_data["pending_action"] = "watch"
+        await update.effective_message.reply_text(
+            "👀 Send the <code>anihome.org</code> anime link you want to watch for new episodes.",
+            parse_mode=ParseMode.HTML,
+            reply_markup=_back_home_keyboard(),
+        )
+        return
+    await _add_to_watchlist(update, context, raw_text)
 
 
 async def cmd_watchlist(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     if await _reject_if_not_owner(update):
         return
+    _clear_pending_action(context)
     store: SettingsStore = context.bot_data["store"]
-    items = store.watched_anime
-    if not items:
-        await update.effective_message.reply_text(
-            "📭 Your Auto-Post Watchlist is empty.\n"
-            "Add one with <code>/watch &lt;anihome_url&gt;</code>",
-            parse_mode=ParseMode.HTML,
-        )
-        return
-
-    lines = [f"👀 <b>Auto-Post Watchlist ({len(items)})</b> · Check every <code>{store.watch_interval}s</code>\n"]
-    for idx, item in enumerate(items, start=1):
-        title = html.escape(str(item.get("title") or item.get("key") or "Anime"))
-        season = int(item.get("last_season") or 1)
-        ep = int(item.get("last_episode") or 0)
-        checked = html.escape(str(item.get("last_checked_at") or "Never"))
-        lines.append(f"{idx}. <b>{title}</b> — <code>S{season:02d}E{ep:02d}</code> (checked: {checked})")
-
-    lines.append("\nRemove: <code>/unwatch &lt;number or name&gt;</code> · Check now: /checknow")
-    await update.effective_message.reply_text("\n".join(lines), parse_mode=ParseMode.HTML)
+    text, kb = _build_watchlist_view(store)
+    await update.effective_message.reply_text(text, parse_mode=ParseMode.HTML, reply_markup=kb)
 
 
 async def cmd_unwatch(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     if await _reject_if_not_owner(update):
         return
+    _clear_pending_action(context)
     store: SettingsStore = context.bot_data["store"]
     ident = " ".join(context.args).strip()
     if not ident:
-        await update.effective_message.reply_text(
-            "Usage: <code>/unwatch &lt;number or anime name&gt;</code>\nSee numbers with /watchlist.",
-            parse_mode=ParseMode.HTML,
-        )
+        text, kb = _build_watchlist_view(store)
+        await update.effective_message.reply_text(text, parse_mode=ParseMode.HTML, reply_markup=kb)
         return
 
     removed = store.remove_watch_item(ident)
     if not removed:
-        await update.effective_message.reply_text("❌ No matching anime found in your watchlist.")
+        await update.effective_message.reply_text(
+            "❌ No matching anime found in your watchlist.",
+            reply_markup=_back_home_keyboard(),
+        )
         return
 
     await update.effective_message.reply_text(
         f"🗑 Removed <b>{html.escape(str(removed.get('title') or removed.get('key')))}</b> from watchlist.",
         parse_mode=ParseMode.HTML,
+        reply_markup=_back_home_keyboard(),
     )
 
 
-async def cmd_checknow(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
-    if await _reject_if_not_owner(update):
-        return
-    store: SettingsStore = context.bot_data["store"]
-    if not store.watched_anime:
-        await update.effective_message.reply_text("📭 Watchlist is empty. Use /watch <url> first.")
-        return
-
-    status_msg = await update.effective_message.reply_text("🔄 Checking all watched anime for new episodes...")
-    result = await check_watchlist_once(context.bot, store, notify_owner=False)
-
+def _format_check_result(result: dict) -> str:
     lines = [
         "✅ <b>Watchlist Check Complete</b>",
         f"🔍 <b>Checked:</b> {result['checked']}",
@@ -347,20 +451,42 @@ async def cmd_checknow(update: Update, context: ContextTypes.DEFAULT_TYPE) -> No
         )
     if result["errors"]:
         lines.append(f"⚠️ <b>Errors:</b> <code>{html.escape('; '.join(result['errors']))}</code>")
+    return "\n".join(lines)
 
-    await status_msg.edit_text("\n".join(lines), parse_mode=ParseMode.HTML)
+
+async def cmd_checknow(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    if await _reject_if_not_owner(update):
+        return
+    _clear_pending_action(context)
+    store: SettingsStore = context.bot_data["store"]
+    if not store.watched_anime:
+        await update.effective_message.reply_text(
+            "📭 Watchlist is empty. Tap <b>👀 Watch New Anime</b> first.",
+            parse_mode=ParseMode.HTML,
+            reply_markup=_back_home_keyboard(
+                [[InlineKeyboardButton("👀 Watch New Anime", callback_data="menu:watch", style="success")]]
+            ),
+        )
+        return
+
+    status_msg = await update.effective_message.reply_text("🔄 Checking all watched anime for new episodes...")
+    result = await check_watchlist_once(context.bot, store, notify_owner=False)
+    kb = _back_home_keyboard([[InlineKeyboardButton("📋 View Watchlist", callback_data="menu:watchlist")]])
+    await status_msg.edit_text(_format_check_result(result), parse_mode=ParseMode.HTML, reply_markup=kb)
 
 
 async def cmd_interval(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     if await _reject_if_not_owner(update):
         return
+    _clear_pending_action(context)
     store: SettingsStore = context.bot_data["store"]
     raw = " ".join(context.args).strip()
     if not raw or not raw.isdigit():
+        kb = _build_interval_keyboard()
         await update.effective_message.reply_text(
-            f"Current check interval: <code>{store.watch_interval}s</code>\n"
-            "Usage: <code>/interval 300</code> (minimum 60 seconds)",
+            f"⏱ Current check interval: <code>{store.watch_interval}s</code>\nChoose a preset below:",
             parse_mode=ParseMode.HTML,
+            reply_markup=kb,
         )
         return
 
@@ -368,7 +494,14 @@ async def cmd_interval(update: Update, context: ContextTypes.DEFAULT_TYPE) -> No
     await update.effective_message.reply_text(
         f"✅ Auto-post check interval updated to <code>{updated}s</code>.",
         parse_mode=ParseMode.HTML,
+        reply_markup=_back_home_keyboard(),
     )
+
+
+def _build_interval_keyboard() -> InlineKeyboardMarkup:
+    row1 = [InlineKeyboardButton(label, callback_data=f"interval:{secs}") for label, secs in INTERVAL_PRESETS[:3]]
+    row2 = [InlineKeyboardButton(label, callback_data=f"interval:{secs}") for label, secs in INTERVAL_PRESETS[3:]]
+    return _back_home_keyboard([row1, row2])
 
 
 async def _handle_anime_request(
@@ -382,7 +515,11 @@ async def _handle_anime_request(
 
     url = extract_anihome_url(raw_text)
     if not url:
-        await msg.reply_text("❌ Please provide a valid <code>anihome.org</code> anime link.", parse_mode=ParseMode.HTML)
+        await msg.reply_text(
+            "❌ Please provide a valid <code>anihome.org</code> anime link.",
+            parse_mode=ParseMode.HTML,
+            reply_markup=_back_home_keyboard(),
+        )
         return
 
     status_msg = await msg.reply_text("🔍 Fetching anime details from AniHome...")
@@ -393,7 +530,7 @@ async def _handle_anime_request(
         caption = format_caption(store.caption_template, info)
     except Exception as exc:
         logger.exception("Failed fetching anime info for %s", url)
-        await status_msg.edit_text(f"❌ Failed to fetch anime details: {exc}")
+        await status_msg.edit_text(f"❌ Failed to fetch anime details: {exc}", reply_markup=_back_home_keyboard())
         return
 
     button_text = store.button_text
@@ -412,8 +549,8 @@ async def _handle_anime_request(
             [
                 [InlineKeyboardButton(text=button_text, url=info.page_url, style=upcoming_style)],
                 [
-                    InlineKeyboardButton(text="✅ Post to Channel", callback_data=f"post:{token}"),
-                    InlineKeyboardButton(text="❌ Cancel", callback_data=f"cancel:{token}"),
+                    InlineKeyboardButton(text="✅ Post to Channel", callback_data=f"post:{token}", style="success"),
+                    InlineKeyboardButton(text="❌ Cancel", callback_data=f"cancel:{token}", style="danger"),
                 ],
             ]
         )
@@ -427,7 +564,7 @@ async def _handle_anime_request(
             )
             await status_msg.delete()
         except Exception as exc:
-            await status_msg.edit_text(f"❌ Failed to render preview: {exc}")
+            await status_msg.edit_text(f"❌ Failed to render preview: {exc}", reply_markup=_back_home_keyboard())
         return
 
     try:
@@ -440,7 +577,7 @@ async def _handle_anime_request(
             button_text,
         )
     except Exception as exc:
-        await status_msg.edit_text(f"❌ {exc}")
+        await status_msg.edit_text(f"❌ {exc}", reply_markup=_back_home_keyboard())
         return
 
     color_name = STYLE_LABELS.get(style, style)
@@ -454,19 +591,30 @@ async def _handle_anime_request(
     if errors:
         summary += f"\n\n⚠️ <b>Errors:</b>\n<code>{html.escape('; '.join(errors))}</code>"
 
-    await status_msg.edit_text(summary, parse_mode=ParseMode.HTML)
+    await status_msg.edit_text(summary, parse_mode=ParseMode.HTML, reply_markup=_back_home_keyboard())
 
 
 async def cmd_post(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     if await _reject_if_not_owner(update):
         return
+    _clear_pending_action(context)
     raw_text = " ".join(context.args).strip()
+    if not raw_text:
+        if context.user_data is not None:
+            context.user_data["pending_action"] = "post"
+        await update.effective_message.reply_text(
+            "📤 Send the <code>anihome.org</code> anime link you want to post.",
+            parse_mode=ParseMode.HTML,
+            reply_markup=_back_home_keyboard(),
+        )
+        return
     await _handle_anime_request(update, context, raw_text, force_preview=False)
 
 
 async def cmd_preview(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     if await _reject_if_not_owner(update):
         return
+    _clear_pending_action(context)
     raw_text = " ".join(context.args).strip()
     await _handle_anime_request(update, context, raw_text, force_preview=True)
 
@@ -475,9 +623,216 @@ async def handle_text_message(update: Update, context: ContextTypes.DEFAULT_TYPE
     if await _reject_if_not_owner(update):
         return
     msg = update.effective_message
+    store: SettingsStore = context.bot_data["store"]
+    pending = context.user_data.get("pending_action") if context.user_data is not None else None
     text = (msg.text or msg.caption or "").strip()
+
+    if pending == "setcaption":
+        new_template = (msg.caption_html or msg.text_html or text).strip()
+        if not new_template:
+            await msg.reply_text("❌ Caption cannot be empty. Send your caption or tap Main Menu.", reply_markup=_back_home_keyboard())
+            return
+        _clear_pending_action(context)
+        store.set_caption_template(new_template)
+        await msg.reply_text(
+            f"✅ Caption template updated!\n\n<pre>{html.escape(new_template)}</pre>",
+            parse_mode=ParseMode.HTML,
+            reply_markup=_back_home_keyboard(),
+        )
+        return
+
+    if pending == "setbutton":
+        if not text:
+            await msg.reply_text("❌ Button text cannot be empty.", reply_markup=_back_home_keyboard())
+            return
+        _clear_pending_action(context)
+        store.set_button_text(text)
+        await msg.reply_text(
+            f"✅ Button text updated to: <code>{html.escape(text)}</code>",
+            parse_mode=ParseMode.HTML,
+            reply_markup=_back_home_keyboard(),
+        )
+        return
+
+    if pending == "setchannel":
+        channels = [c.strip() for c in text.replace(",", " ").split() if c.strip()]
+        if not channels:
+            await msg.reply_text("❌ Send a valid channel ID (e.g. <code>-1001234567890</code>).", parse_mode=ParseMode.HTML, reply_markup=_back_home_keyboard())
+            return
+        _clear_pending_action(context)
+        store.set_channel_ids(channels)
+        await msg.reply_text(
+            f"✅ Target channel(s) updated: <code>{html.escape(', '.join(channels))}</code>",
+            parse_mode=ParseMode.HTML,
+            reply_markup=_back_home_keyboard(),
+        )
+        return
+
+    if pending == "watch":
+        _clear_pending_action(context)
+        await _add_to_watchlist(update, context, text)
+        return
+
+    if pending == "post":
+        _clear_pending_action(context)
+        await _handle_anime_request(update, context, text, force_preview=False)
+        return
+
     if extract_anihome_url(text):
         await _handle_anime_request(update, context, text, force_preview=False)
+
+
+async def _handle_menu_callback(update: Update, context: ContextTypes.DEFAULT_TYPE, action: str) -> None:
+    query = update.callback_query
+    store: SettingsStore = context.bot_data["store"]
+
+    if action == "home":
+        _clear_pending_action(context)
+        await query.edit_message_text(
+            build_main_menu_text(store),
+            parse_mode=ParseMode.HTML,
+            reply_markup=build_main_menu_keyboard(store),
+        )
+        return
+
+    if action == "togglemode":
+        _clear_pending_action(context)
+        store.toggle_auto_post()
+        await query.edit_message_text(
+            build_main_menu_text(store),
+            parse_mode=ParseMode.HTML,
+            reply_markup=build_main_menu_keyboard(store),
+        )
+        return
+
+    if action == "post":
+        if context.user_data is not None:
+            context.user_data["pending_action"] = "post"
+        await query.edit_message_text(
+            "📤 <b>Post Anime Link</b>\n\n"
+            "Send any <code>anihome.org</code> link now (e.g. <code>https://anime.anihome.org/hin/anime/...</code>).\n"
+            "Optional: add <code>S02E05</code> or <code>ep 5</code> next to the link.",
+            parse_mode=ParseMode.HTML,
+            reply_markup=_back_home_keyboard(),
+        )
+        return
+
+    if action == "watch":
+        if context.user_data is not None:
+            context.user_data["pending_action"] = "watch"
+        await query.edit_message_text(
+            "👀 <b>Add Anime to Auto-Post Watchlist</b>\n\n"
+            "Send the <code>anihome.org</code> anime link now. Whenever a new episode arrives on AniHome, "
+            "it will be posted automatically to your channel!",
+            parse_mode=ParseMode.HTML,
+            reply_markup=_back_home_keyboard(),
+        )
+        return
+
+    if action == "watchlist":
+        _clear_pending_action(context)
+        text, kb = _build_watchlist_view(store)
+        await query.edit_message_text(text, parse_mode=ParseMode.HTML, reply_markup=kb)
+        return
+
+    if action == "checknow":
+        _clear_pending_action(context)
+        if not store.watched_anime:
+            kb = _back_home_keyboard(
+                [[InlineKeyboardButton("👀 Watch New Anime", callback_data="menu:watch", style="success")]]
+            )
+            await query.edit_message_text("📭 Watchlist is empty. Add an anime first!", reply_markup=kb)
+            return
+        await query.edit_message_text("🔄 Checking all watched anime for new episodes...")
+        result = await check_watchlist_once(context.bot, store, notify_owner=False)
+        kb = _back_home_keyboard([[InlineKeyboardButton("📋 View Watchlist", callback_data="menu:watchlist")]])
+        await query.edit_message_text(_format_check_result(result), parse_mode=ParseMode.HTML, reply_markup=kb)
+        return
+
+    if action == "setcaption":
+        if context.user_data is not None:
+            context.user_data["pending_action"] = "setcaption"
+        kb = _back_home_keyboard(
+            [
+                [
+                    InlineKeyboardButton("👁 View Placeholders", callback_data="menu:template"),
+                    InlineKeyboardButton("🔄 Reset Default", callback_data="menu:resetcaption"),
+                ]
+            ]
+        )
+        await query.edit_message_text(
+            "📝 <b>Set Custom Caption Template</b>\n\n"
+            "Send your formatted caption message now (supports bold, italic, quotes, and variables like "
+            "<code>{title}</code>, <code>{season}</code>, <code>{episode}</code>, <code>{genres}</code>, <code>{language}</code>).",
+            parse_mode=ParseMode.HTML,
+            reply_markup=kb,
+        )
+        return
+
+    if action == "resetcaption":
+        _clear_pending_action(context)
+        tpl = store.reset_caption_template()
+        await query.edit_message_text(
+            f"🔄 Reset caption template to default:\n<pre>{html.escape(tpl)}</pre>",
+            parse_mode=ParseMode.HTML,
+            reply_markup=_back_home_keyboard(),
+        )
+        return
+
+    if action == "template":
+        _clear_pending_action(context)
+        escaped = html.escape(store.caption_template)
+        kb = _back_home_keyboard(
+            [
+                [
+                    InlineKeyboardButton("📝 Change Caption", callback_data="menu:setcaption", style="primary"),
+                    InlineKeyboardButton("🔄 Reset Default", callback_data="menu:resetcaption"),
+                ]
+            ]
+        )
+        await query.edit_message_text(
+            f"📋 <b>Current Caption Template:</b>\n<pre>{escaped}</pre>\n\n{TEMPLATE_HELP}",
+            parse_mode=ParseMode.HTML,
+            reply_markup=kb,
+        )
+        return
+
+    if action == "setbutton":
+        if context.user_data is not None:
+            context.user_data["pending_action"] = "setbutton"
+        await query.edit_message_text(
+            f"🔘 <b>Button Text</b>\n\nCurrent: <code>{html.escape(store.button_text)}</code>\n"
+            "Send the new button text now (color rotates automatically on every post: Blue → Green → Red).",
+            parse_mode=ParseMode.HTML,
+            reply_markup=_back_home_keyboard(),
+        )
+        return
+
+    if action == "setchannel":
+        if context.user_data is not None:
+            context.user_data["pending_action"] = "setchannel"
+        current = ", ".join(store.channel_ids) if store.channel_ids else "Not set"
+        await query.edit_message_text(
+            f"📢 <b>Target Channel ID</b>\n\nCurrent: <code>{html.escape(current)}</code>\n"
+            "Send the new channel ID (e.g. <code>-1001234567890</code> or <code>@channel</code>) now.",
+            parse_mode=ParseMode.HTML,
+            reply_markup=_back_home_keyboard(),
+        )
+        return
+
+    if action == "setinterval":
+        _clear_pending_action(context)
+        await query.edit_message_text(
+            f"⏱ <b>Auto-Post Check Interval</b>\n\nCurrent: <code>{store.watch_interval}s</code>\n"
+            "Tap a preset below to update:",
+            parse_mode=ParseMode.HTML,
+            reply_markup=_build_interval_keyboard(),
+        )
+        return
+
+    if action == "help":
+        _clear_pending_action(context)
+        await query.edit_message_text(_help_text(), parse_mode=ParseMode.HTML, reply_markup=_back_home_keyboard())
 
 
 async def handle_callback(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
@@ -489,17 +844,40 @@ async def handle_callback(update: Update, context: ContextTypes.DEFAULT_TYPE) ->
     data = query.data or ""
     if ":" not in data:
         return
-    action, token = data.split(":", 1)
+    prefix, value = data.split(":", 1)
+    store: SettingsStore = context.bot_data["store"]
 
-    if action == "watchpost":
-        info = PENDING_WATCH_POSTS.pop(token, None)
+    if prefix == "menu":
+        await _handle_menu_callback(update, context, value)
+        return
+
+    if prefix == "interval":
+        if value.isdigit():
+            updated = store.set_watch_interval(int(value))
+            await query.edit_message_text(
+                f"✅ Auto-post check interval updated to <code>{updated}s</code>.",
+                parse_mode=ParseMode.HTML,
+                reply_markup=_back_home_keyboard(),
+            )
+        return
+
+    if prefix == "unwatch":
+        removed = store.remove_watch_item(value)
+        text, kb = _build_watchlist_view(store)
+        if removed:
+            title = html.escape(str(removed.get("title") or removed.get("key") or "Anime"))
+            text = f"🗑 Removed <b>{title}</b>.\n\n{text}"
+        await query.edit_message_text(text, parse_mode=ParseMode.HTML, reply_markup=kb)
+        return
+
+    if prefix == "watchpost":
+        info = PENDING_WATCH_POSTS.pop(value, None)
         if not info:
             await query.message.reply_text("⚠️ Request expired. Send the link directly to post.")
             return
-        store: SettingsStore = context.bot_data["store"]
         try:
             posted, errors, style = await publish_anime_info(context.bot, store, info)
-            await query.edit_message_reply_markup(reply_markup=None)
+            await query.edit_message_reply_markup(reply_markup=_back_home_keyboard())
             color_name = STYLE_LABELS.get(style, style)
             msg = (
                 f"✅ Posted <b>{html.escape(info.title)}</b> (S{info.season:02d}E{info.episode:02d}, "
@@ -507,23 +885,22 @@ async def handle_callback(update: Update, context: ContextTypes.DEFAULT_TYPE) ->
             )
             if errors:
                 msg += f"\n⚠️ Errors: <code>{html.escape('; '.join(errors))}</code>"
-            await query.message.reply_text(msg, parse_mode=ParseMode.HTML)
+            await query.message.reply_text(msg, parse_mode=ParseMode.HTML, reply_markup=_back_home_keyboard())
         except Exception as exc:
             await query.message.reply_text(f"❌ Failed posting: {exc}")
         return
 
-    payload = PENDING_POSTS.pop(token, None)
+    payload = PENDING_POSTS.pop(value, None)
 
-    if action == "cancel":
+    if prefix == "cancel":
         await query.edit_message_reply_markup(reply_markup=None)
-        await query.message.reply_text("❌ Post cancelled.")
+        await query.message.reply_text("❌ Post cancelled.", reply_markup=_back_home_keyboard())
         return
 
-    if action == "post":
+    if prefix == "post":
         if not payload:
             await query.message.reply_text("⚠️ This preview has expired. Please send the link again.")
             return
-        store = context.bot_data["store"]
         try:
             posted, errors, style = await publish_to_channels(
                 context.bot,
@@ -543,7 +920,7 @@ async def handle_callback(update: Update, context: ContextTypes.DEFAULT_TYPE) ->
             )
             if errors:
                 msg += f"\n⚠️ Errors: <code>{html.escape('; '.join(errors))}</code>"
-            await query.message.reply_text(msg, parse_mode=ParseMode.HTML)
+            await query.message.reply_text(msg, parse_mode=ParseMode.HTML, reply_markup=_back_home_keyboard())
         except Exception as exc:
             await query.message.reply_text(f"❌ Failed posting: {exc}")
 

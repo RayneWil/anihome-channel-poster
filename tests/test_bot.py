@@ -224,6 +224,40 @@ class ButtonAndWatcherTests(unittest.TestCase):
                 storage.SETTINGS_FILE = self._orig_settings_file
                 config.MONGO_URI = self._orig_mongo_uri
 
+    def test_start_menu_keyboard_and_watchlist_view(self) -> None:
+        import bot as bot_mod
+
+        with tempfile.TemporaryDirectory() as tmp:
+            store, storage = self._make_store(tmp)
+            try:
+                store.upsert_watch_item(
+                    {
+                        "key": "hin:test-anime",
+                        "url": "https://anime.anihome.org/hin/anime/test-anime",
+                        "title": "Test Anime",
+                        "last_season": 1,
+                        "last_episode": 5,
+                    }
+                )
+                menu_text = bot_mod.build_main_menu_text(store)
+                kb = bot_mod.build_main_menu_keyboard(store)
+                all_callbacks = [b.callback_data for row in kb.inline_keyboard for b in row]
+                self.assertIn("Watchlist:</b> <code>1</code>", menu_text)
+                self.assertIn("menu:post", all_callbacks)
+                self.assertIn("menu:watch", all_callbacks)
+                self.assertIn("menu:watchlist", all_callbacks)
+                self.assertIn("menu:setcaption", all_callbacks)
+                self.assertIn("menu:togglemode", all_callbacks)
+
+                wl_text, wl_kb = bot_mod._build_watchlist_view(store)
+                wl_callbacks = [b.callback_data for row in wl_kb.inline_keyboard for b in row]
+                self.assertIn("Test Anime", wl_text)
+                self.assertIn("unwatch:1", wl_callbacks)
+                self.assertIn("menu:home", wl_callbacks)
+            finally:
+                storage.SETTINGS_FILE = self._orig_settings_file
+                config.MONGO_URI = self._orig_mongo_uri
+
 
 if __name__ == "__main__":
     unittest.main()

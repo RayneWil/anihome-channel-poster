@@ -8,6 +8,7 @@ Built for **Render** free-tier deployment out of the box (includes an HTTP `/hea
 
 ## Features
 
+- **Interactive `/start` Dashboard**: Manage posting, Auto-Post Watchlist, captions, button text, channel IDs, mode, and intervals with inline buttons — no need to type commands repeatedly.
 - **Automatic AniHome Metadata Detection**: Queries the AniHome backend API with SEO HTML prerender fallback to extract Title, Season (automatically pulling season numbers out of titles like `Black Clover Season 2`), Latest Episode, Episode Range, Poster, Genres, Year, Status, Rating, and Language.
 - **Auto-Post Episode Watcher (`/watch`)**: Register any AniHome anime URL and the bot checks AniHome periodically (default every 5 minutes) and automatically posts to your channel whenever a new episode releases!
 - **Rotating Colored Watch Button**: Automatically cycles Telegram inline button colors (`primary` Blue → `success` Green → `danger` Red) on every post so no two consecutive posts have the same button color.

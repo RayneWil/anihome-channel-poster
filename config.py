@@ -39,7 +39,8 @@ MONGO_DB_NAME: str = os.getenv("MONGO_DB_NAME", "anihome_poster_bot").strip()
 
 PORT: int = int(os.getenv("PORT", "10000"))
 REQUEST_TIMEOUT: float = float(os.getenv("REQUEST_TIMEOUT", "35"))
-WATCH_INTERVAL_SECONDS: int = max(60, int(os.getenv("WATCH_INTERVAL_SECONDS", "300")))
+POST_DELAY_SECONDS: int = max(0, int(os.getenv("POST_DELAY_SECONDS", "300")))
+SCHEDULE_POLL_FALLBACK_SECONDS: int = max(60, int(os.getenv("SCHEDULE_POLL_FALLBACK_SECONDS", "120")))
 
 DEFAULT_CAPTION_TEMPLATE: str = os.getenv(
     "CAPTION_TEMPLATE",

@@ -56,6 +56,15 @@ class AnimeInfo:
     language: str
     release_season: str
     page_url: str
+    anilist_id: Optional[int] = None
+
+
+@dataclass
+class ScheduleEntry:
+    anime_id: Optional[int]
+    episode: int
+    airing_at: int
+    title: str
 
 
 def extract_anihome_url(text: str) -> Optional[str]:
@@ -424,6 +433,12 @@ async def fetch_anime_info(
                 except httpx.HTTPError:
                     pass
 
+            raw_anilist = api_data.get("anilistId") or api_data.get("anilist_id")
+            try:
+                anilist_id = int(raw_anilist) if raw_anilist is not None else None
+            except (TypeError, ValueError):
+                anilist_id = None
+
             return AnimeInfo(
                 title=title,
                 season=season,
@@ -438,6 +453,7 @@ async def fetch_anime_info(
                 language=language_label,
                 release_season=release_season,
                 page_url=url,
+                anilist_id=anilist_id,
             )
 
         # Fallback: parse HTML page directly
@@ -450,3 +466,79 @@ async def fetch_anime_info(
             season_override=season_override,
             episode_override=episode_override,
         )
+
+
+def _normalize_title_key(text: str) -> str:
+    return re.sub(r"[^a-z0-9]+", " ", (text or "").lower()).strip()
+
+
+async def fetch_schedule_entries(lang: str = "hin") -> list[ScheduleEntry]:
+    """Fetches AniHome's airing schedule (/api/schedule) with episode airing timestamps."""
+    headers = {"User-Agent": USER_AGENT, "Accept": "application/json"}
+    timeout = httpx.Timeout(config.REQUEST_TIMEOUT, connect=15.0)
+    url = f"{config.ANIHOME_API_BASE}/api/schedule?lang={lang}"
+
+    async with httpx.AsyncClient(timeout=timeout, follow_redirects=True, headers=headers) as client:
+        resp = await client.get(url)
+        resp.raise_for_status()
+        payload = resp.json()
+
+    items = payload.get("items") if isinstance(payload, dict) else []
+    entries: list[ScheduleEntry] = []
+    for raw in items or []:
+        if not isinstance(raw, dict):
+            continue
+        try:
+            ep = int(raw.get("episode"))
+            airing_at = int(raw.get("airingAt"))
+        except (TypeError, ValueError):
+            continue
+        raw_aid = raw.get("animeId")
+        try:
+            anime_id = int(raw_aid) if raw_aid is not None else None
+        except (TypeError, ValueError):
+            anime_id = None
+        title = str(raw.get("englishTitle") or raw.get("title") or raw.get("romajiTitle") or "").strip()
+        entries.append(
+            ScheduleEntry(
+                anime_id=anime_id,
+                episode=ep,
+                airing_at=airing_at,
+                title=title,
+            )
+        )
+    return entries
+
+
+def find_schedule_for_anime(
+    entries: list[ScheduleEntry],
+    anilist_id: Optional[int],
+    title: str,
+    last_episode: int = 0,
+) -> Optional[ScheduleEntry]:
+    """Finds the best matching schedule entry for an anime (upcoming episode preferred)."""
+    if not entries:
+        return None
+
+    matches: list[ScheduleEntry] = []
+    if anilist_id is not None:
+        matches = [e for e in entries if e.anime_id == anilist_id]
+
+    if not matches and title:
+        clean_target, _ = extract_season_from_title(title)
+        norm_targets = {_normalize_title_key(title), _normalize_title_key(clean_target)} - {""}
+        for entry in entries:
+            entry_clean, _ = extract_season_from_title(entry.title)
+            if (
+                _normalize_title_key(entry.title) in norm_targets
+                or _normalize_title_key(entry_clean) in norm_targets
+            ):
+                matches.append(entry)
+
+    if not matches:
+        return None
+
+    newer = [e for e in matches if e.episode > last_episode]
+    if newer:
+        return min(newer, key=lambda e: (e.airing_at, e.episode))
+    return max(matches, key=lambda e: (e.airing_at, e.episode))

@@ -206,10 +206,25 @@ class ButtonAndWatcherTests(unittest.TestCase):
                 mock_bot.send_message = AsyncMock()
 
                 async def _run_checks():
-                    with patch.object(watcher, "fetch_anime_info", AsyncMock(return_value=new_info)):
+                    with (
+                        patch.object(watcher, "fetch_anime_info", AsyncMock(return_value=new_info)),
+                        patch.object(watcher, "fetch_schedule_entries", AsyncMock(return_value=[])),
+                    ):
+                        # With delay > 0, first detection schedules pending_post instead of posting immediately
+                        store.set_post_delay(120)
+                        res_sched = await watcher.check_watchlist_once(mock_bot, store, notify_owner=False)
+                        self.assertEqual(len(res_sched["posted"]), 0)
+                        self.assertEqual(len(res_sched["scheduled"]), 1)
+                        self.assertIsNotNone(store.watched_anime[0].get("pending_post"))
+
+                        # Simulate delay elapsed -> now posts to channel
+                        pending = dict(store.watched_anime[0]["pending_post"])
+                        pending["post_at"] = 1
+                        store.update_watch_item_fields("hin:black-clover-season-2-hindi-subbed", {"pending_post": pending})
                         res1 = await watcher.check_watchlist_once(mock_bot, store, notify_owner=False)
                         self.assertEqual(len(res1["posted"]), 1)
                         self.assertEqual(store.watched_anime[0]["last_episode"], 10)
+                        self.assertIsNone(store.watched_anime[0].get("pending_post"))
 
                         # Second run with same episode must NOT double-post
                         res2 = await watcher.check_watchlist_once(mock_bot, store, notify_owner=False)
@@ -223,6 +238,40 @@ class ButtonAndWatcherTests(unittest.TestCase):
             finally:
                 storage.SETTINGS_FILE = self._orig_settings_file
                 config.MONGO_URI = self._orig_mongo_uri
+
+    def test_duration_parser_and_schedule_wakeup(self) -> None:
+        from scraper import ScheduleEntry, find_schedule_for_anime
+        from storage import format_duration, parse_duration_seconds
+        import watcher
+
+        self.assertEqual(parse_duration_seconds("0"), 0)
+        self.assertEqual(parse_duration_seconds("instant"), 0)
+        self.assertEqual(parse_duration_seconds("45s"), 45)
+        self.assertEqual(parse_duration_seconds("5m"), 300)
+        self.assertEqual(parse_duration_seconds("1h 30m"), 5400)
+        self.assertIsNone(parse_duration_seconds("abc"))
+        self.assertEqual(format_duration(0), "Instant (0s)")
+        self.assertEqual(format_duration(5400), "1h 30m")
+
+        entries = [
+            ScheduleEntry(anime_id=195604, episode=10, airing_at=2000, title="Black Clover Season 2"),
+            ScheduleEntry(anime_id=207191, episode=9, airing_at=900, title="Witch"),
+        ]
+        found = find_schedule_for_anime(entries, 195604, "Black Clover", last_episode=9)
+        self.assertIsNotNone(found)
+        self.assertEqual(found.episode, 10)
+
+        wake_future = watcher.compute_next_wakeup_seconds(
+            [{"last_episode": 9, "scheduled_episode": 10, "next_airing_at": 1500}],
+            now_ts=1000,
+        )
+        self.assertEqual(wake_future, 500)
+
+        wake_pending = watcher.compute_next_wakeup_seconds(
+            [{"last_episode": 9, "pending_post": {"post_at": 1042}}],
+            now_ts=1000,
+        )
+        self.assertEqual(wake_pending, 42)
 
     def test_start_menu_keyboard_and_watchlist_view(self) -> None:
         import bot as bot_mod

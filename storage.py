@@ -1,6 +1,7 @@
 import json
 import logging
 from pathlib import Path
+import re
 from typing import Any, Optional
 
 import config
@@ -9,6 +10,63 @@ logger = logging.getLogger(__name__)
 
 SETTINGS_FILE: Path = config.DATA_DIR / "settings.json"
 BUTTON_STYLES: tuple[str, ...] = ("primary", "success", "danger")
+
+_DURATION_TOKEN_RE = re.compile(
+    r"(\d+)\s*(h|hr|hrs|hour|hours|m|min|mins|minute|minutes|s|sec|secs|second|seconds)?",
+    re.IGNORECASE,
+)
+
+
+def format_duration(seconds: int) -> str:
+    """Formats seconds into a compact human-readable duration."""
+    secs = max(0, int(seconds))
+    if secs == 0:
+        return "Instant (0s)"
+    days, rem = divmod(secs, 86400)
+    hours, rem = divmod(rem, 3600)
+    mins, secs_rem = divmod(rem, 60)
+    parts: list[str] = []
+    if days:
+        parts.append(f"{days}d")
+    if hours:
+        parts.append(f"{hours}h")
+    if mins:
+        parts.append(f"{mins}m")
+    if secs_rem and not days:
+        parts.append(f"{secs_rem}s")
+    return " ".join(parts) or "0s"
+
+
+def parse_duration_seconds(raw: str) -> Optional[int]:
+    """Parses strings like '0', 'instant', '30s', '5m', '1h 30m' into non-negative seconds."""
+    text = (raw or "").strip().lower()
+    if not text:
+        return None
+    if text in ("0", "0s", "instant", "now", "none", "off"):
+        return 0
+
+    cleaned = re.sub(r"[\s,]+", "", text)
+    pos = 0
+    total = 0
+    matched_any = False
+
+    for m in _DURATION_TOKEN_RE.finditer(cleaned):
+        if m.start() != pos:
+            return None
+        pos = m.end()
+        val = int(m.group(1))
+        unit = (m.group(2) or "s").lower()
+        if unit.startswith("h"):
+            total += val * 3600
+        elif unit.startswith("m"):
+            total += val * 60
+        else:
+            total += val
+        matched_any = True
+
+    if not matched_any or pos != len(cleaned):
+        return None
+    return max(0, total)
 
 
 class SettingsStore:
@@ -37,7 +95,7 @@ class SettingsStore:
             "channel_ids": list(config.DEFAULT_CHANNEL_IDS),
             "auto_post": config.AUTO_POST_DEFAULT,
             "button_style_index": 0,
-            "watch_interval": config.WATCH_INTERVAL_SECONDS,
+            "post_delay": config.POST_DELAY_SECONDS,
             "watched_anime": [],
         }
 
@@ -48,7 +106,7 @@ class SettingsStore:
             "channel_ids",
             "auto_post",
             "button_style_index",
-            "watch_interval",
+            "post_delay",
             "watched_anime",
         )
         for key in keys:
@@ -150,15 +208,16 @@ class SettingsStore:
         return self.auto_post
 
     @property
-    def watch_interval(self) -> int:
+    def post_delay(self) -> int:
+        """Delay in seconds after a new episode is detected on AniHome before posting."""
         try:
-            return max(60, int(self._data.get("watch_interval") or config.WATCH_INTERVAL_SECONDS))
+            return max(0, int(self._data.get("post_delay", config.POST_DELAY_SECONDS)))
         except (TypeError, ValueError):
-            return config.WATCH_INTERVAL_SECONDS
+            return config.POST_DELAY_SECONDS
 
-    def set_watch_interval(self, seconds: int) -> int:
-        clamped = max(60, int(seconds))
-        self._data["watch_interval"] = clamped
+    def set_post_delay(self, seconds: int) -> int:
+        clamped = max(0, int(seconds))
+        self._data["post_delay"] = clamped
         self._save()
         return clamped
 
@@ -183,6 +242,15 @@ class SettingsStore:
         self._save()
         return True
 
+    def update_watch_item_fields(self, key: str, fields: dict[str, Any]) -> None:
+        items = self.watched_anime
+        for existing in items:
+            if existing.get("key") == key:
+                existing.update(fields)
+                self._data["watched_anime"] = items
+                self._save()
+                return
+
     def update_watch_progress(
         self,
         key: str,
@@ -192,18 +260,16 @@ class SettingsStore:
         checked_at: str,
         posted_at: Optional[str] = None,
     ) -> None:
-        items = self.watched_anime
-        for existing in items:
-            if existing.get("key") == key:
-                existing["title"] = title
-                existing["last_season"] = season
-                existing["last_episode"] = episode
-                existing["last_checked_at"] = checked_at
-                if posted_at:
-                    existing["last_posted_at"] = posted_at
-                self._data["watched_anime"] = items
-                self._save()
-                return
+        fields: dict[str, Any] = {
+            "title": title,
+            "last_season": season,
+            "last_episode": episode,
+            "last_checked_at": checked_at,
+        }
+        if posted_at:
+            fields["last_posted_at"] = posted_at
+            fields["pending_post"] = None
+        self.update_watch_item_fields(key, fields)
 
     def remove_watch_item(self, identifier: str) -> Optional[dict[str, Any]]:
         """Removes a watched anime by 1-based index, key, URL, or slug/title match."""

@@ -1,6 +1,7 @@
 import asyncio
 import html
 import logging
+import time
 from typing import Optional
 import uuid
 
@@ -29,22 +30,28 @@ from scraper import (
     extract_anihome_url,
     extract_overrides,
     fetch_anime_info,
+    fetch_schedule_entries,
+    find_schedule_for_anime,
     parse_anihome_path,
 )
-from storage import SettingsStore
-from watcher import _utc_now_iso, check_watchlist_once, watch_loop
+from storage import SettingsStore, format_duration, parse_duration_seconds
+from watcher import _utc_now_iso, check_watchlist_once, wake_watcher, watch_loop
 
 logger = logging.getLogger(__name__)
 
 PENDING_POSTS: dict[str, dict[str, str]] = {}
 PENDING_WATCH_POSTS: dict[str, AnimeInfo] = {}
 
-INTERVAL_PRESETS: tuple[tuple[str, int], ...] = (
-    ("1 min", 60),
-    ("3 min", 180),
-    ("5 min", 300),
-    ("10 min", 600),
-    ("15 min", 900),
+DELAY_PRESETS_ROW1: tuple[tuple[str, int], ...] = (
+    ("⚡ Instant", 0),
+    ("1m", 60),
+    ("5m", 300),
+    ("10m", 600),
+)
+DELAY_PRESETS_ROW2: tuple[tuple[str, int], ...] = (
+    ("15m", 900),
+    ("30m", 1800),
+    ("1h", 3600),
 )
 
 
@@ -78,6 +85,7 @@ def build_main_menu_text(store: SettingsStore) -> str:
     mode_label = "Auto-Post (Instant)" if store.auto_post else "Preview & Confirm"
     next_color = STYLE_LABELS.get(store.peek_button_style(), "Blue")
     watch_count = len(store.watched_anime)
+    delay_label = format_duration(store.post_delay)
     return (
         "⚡ <b>AniHome Channel Poster Bot</b>\n\n"
         "Use the buttons below to manage everything without typing commands, "
@@ -85,13 +93,15 @@ def build_main_menu_text(store: SettingsStore) -> str:
         f"📢 <b>Channel(s):</b> <code>{html.escape(channels)}</code>\n"
         f"🔘 <b>Button:</b> <code>{html.escape(store.button_text)}</code> (Next color: <b>{next_color}</b>)\n"
         f"🔄 <b>Post Mode:</b> <code>{mode_label}</code>\n"
-        f"👀 <b>Watchlist:</b> <code>{watch_count}</code> anime (every <code>{store.watch_interval}s</code>)"
+        f"👀 <b>Watchlist:</b> <code>{watch_count}</code> anime (schedule-synced)\n"
+        f"⏱ <b>Post Delay:</b> <code>{html.escape(delay_label)}</code> after episode detected"
     )
 
 
 def build_main_menu_keyboard(store: SettingsStore) -> InlineKeyboardMarkup:
     mode_btn_label = "⚙️ Mode: Auto-Post" if store.auto_post else "⚙️ Mode: Preview"
     watch_count = len(store.watched_anime)
+    delay_label = format_duration(store.post_delay)
     return InlineKeyboardMarkup(
         [
             [
@@ -112,7 +122,7 @@ def build_main_menu_keyboard(store: SettingsStore) -> InlineKeyboardMarkup:
             ],
             [
                 InlineKeyboardButton(mode_btn_label, callback_data="menu:togglemode"),
-                InlineKeyboardButton(f"⏱ Interval ({store.watch_interval}s)", callback_data="menu:setinterval"),
+                InlineKeyboardButton(f"⏱ Post Delay ({delay_label})", callback_data="menu:setdelay"),
             ],
             [
                 InlineKeyboardButton("❓ Help & Placeholders", callback_data="menu:help"),
@@ -127,27 +137,57 @@ def _back_home_keyboard(extra_rows: Optional[list[list[InlineKeyboardButton]]] =
     return InlineKeyboardMarkup(rows)
 
 
+def _build_delay_keyboard() -> InlineKeyboardMarkup:
+    row1 = [InlineKeyboardButton(label, callback_data=f"delay:{secs}") for label, secs in DELAY_PRESETS_ROW1]
+    row2 = [InlineKeyboardButton(label, callback_data=f"delay:{secs}") for label, secs in DELAY_PRESETS_ROW2]
+    row3 = [InlineKeyboardButton("✏️ Custom Time", callback_data="menu:customdelay", style="primary")]
+    return _back_home_keyboard([row1, row2, row3])
+
+
+def _describe_watch_status(item: dict, now_ts: int) -> str:
+    pending = item.get("pending_post")
+    if isinstance(pending, dict) and pending.get("post_at") is not None:
+        rem = max(0, int(pending["post_at"]) - now_ts)
+        ep = int(pending.get("episode") or item.get("last_episode") or 0)
+        return f"⏳ Ep {ep:02d} detected → posting in <b>{format_duration(rem)}</b>"
+
+    last_ep = int(item.get("last_episode") or 0)
+    sched_ep = item.get("scheduled_episode")
+    next_air = item.get("next_airing_at")
+    if next_air is not None and sched_ep is not None and int(sched_ep) > last_ep:
+        rem = int(next_air) - now_ts
+        if rem > 0:
+            return f"🗓 Ep {int(sched_ep):02d} airs in <b>{format_duration(rem)}</b>"
+        return f"🔍 Ep {int(sched_ep):02d} due — checking site"
+
+    return "🔍 Monitoring site"
+
+
 def _build_watchlist_view(store: SettingsStore) -> tuple[str, InlineKeyboardMarkup]:
     items = store.watched_anime
     if not items:
         text = (
             "📭 <b>Auto-Post Watchlist is Empty</b>\n\n"
             "Tap <b>👀 Watch New Anime</b> below and send an <code>anihome.org</code> link "
-            "to automatically post future episodes to your channel."
+            "to automatically track its AniHome schedule and post new episodes."
         )
         kb = _back_home_keyboard(
             [[InlineKeyboardButton("👀 Watch New Anime", callback_data="menu:watch", style="success")]]
         )
         return text, kb
 
-    lines = [f"👀 <b>Auto-Post Watchlist ({len(items)})</b> · Every <code>{store.watch_interval}s</code>\n"]
+    now_ts = int(time.time())
+    delay_label = format_duration(store.post_delay)
+    lines = [
+        f"👀 <b>Auto-Post Watchlist ({len(items)})</b> · Post Delay: <code>{html.escape(delay_label)}</code>\n"
+    ]
     rows: list[list[InlineKeyboardButton]] = []
     for idx, item in enumerate(items, start=1):
         raw_title = str(item.get("title") or item.get("key") or "Anime")
         season = int(item.get("last_season") or 1)
         ep = int(item.get("last_episode") or 0)
-        checked = html.escape(str(item.get("last_checked_at") or "Never"))
-        lines.append(f"{idx}. <b>{html.escape(raw_title)}</b> — <code>S{season:02d}E{ep:02d}</code> (checked: {checked})")
+        status_line = _describe_watch_status(item, now_ts)
+        lines.append(f"{idx}. <b>{html.escape(raw_title)}</b> (<code>S{season:02d}E{ep:02d}</code>)\n   {status_line}")
         short_name = raw_title if len(raw_title) <= 22 else raw_title[:20] + "…"
         rows.append(
             [InlineKeyboardButton(f"🗑 Remove #{idx}: {short_name}", callback_data=f"unwatch:{idx}", style="danger")]
@@ -174,6 +214,21 @@ async def cmd_start(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     )
 
 
+def _help_text() -> str:
+    return (
+        "📖 <b>How to Use</b>\n\n"
+        "1️⃣ <b>Instant Post:</b> Tap <b>📤 Post Anime Link</b> or paste any <code>anihome.org</code> link:\n"
+        "<code>https://anime.anihome.org/hin/anime/...</code>\n\n"
+        "2️⃣ <b>Schedule-Aware Auto-Post:</b>\n"
+        "Tap <b>👀 Watch New Anime</b> — the bot reads AniHome's airing schedule for when the next episode arrives. "
+        "Once detected live on AniHome, it waits your configured <b>Post Delay</b> (e.g. <code>5m</code>, <code>30m</code>, "
+        "or <code>0s</code>) and auto-posts to your channel with a rotating colored button.\n\n"
+        "3️⃣ <b>Optional Episode / Season Override:</b>\n"
+        "• <code>&lt;url&gt; S02E05</code> · <code>&lt;url&gt; ep 5</code> · <code>&lt;url&gt;?season=2&amp;ep=5</code>\n\n"
+        f"{TEMPLATE_HELP}"
+    )
+
+
 async def cmd_help(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     if await _reject_if_not_owner(update):
         return
@@ -182,20 +237,6 @@ async def cmd_help(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
         _help_text(),
         parse_mode=ParseMode.HTML,
         reply_markup=_back_home_keyboard(),
-    )
-
-
-def _help_text() -> str:
-    return (
-        "📖 <b>How to Use</b>\n\n"
-        "1️⃣ <b>Instant Post:</b> Tap <b>📤 Post Anime Link</b> or paste any <code>anihome.org</code> link:\n"
-        "<code>https://anime.anihome.org/hin/anime/...</code>\n\n"
-        "2️⃣ <b>Auto-Post New Episodes:</b>\n"
-        "Tap <b>👀 Watch New Anime</b> (or send <code>/watch &lt;url&gt;</code>) — whenever a new episode comes on AniHome, "
-        "the bot automatically posts it with your caption and a rotating colored button.\n\n"
-        "3️⃣ <b>Optional Episode / Season Override:</b>\n"
-        "• <code>&lt;url&gt; S02E05</code> · <code>&lt;url&gt; ep 5</code> · <code>&lt;url&gt;?season=2&amp;ep=5</code>\n\n"
-        f"{TEMPLATE_HELP}"
     )
 
 
@@ -346,7 +387,7 @@ async def _add_to_watchlist(update: Update, context: ContextTypes.DEFAULT_TYPE, 
         )
         return
 
-    status_msg = await msg.reply_text("🔍 Adding anime to Auto-Post Watchlist...")
+    status_msg = await msg.reply_text("🔍 Checking AniHome anime details & schedule...")
     try:
         info = await fetch_anime_info(url)
     except Exception as exc:
@@ -356,29 +397,56 @@ async def _add_to_watchlist(update: Update, context: ContextTypes.DEFAULT_TYPE, 
 
     lang, slug, _ = parse_anihome_path(url)
     key = f"{lang}:{slug}"
+    now_ts = int(time.time())
     now_str = _utc_now_iso()
+
+    next_airing_at: Optional[int] = None
+    scheduled_ep: Optional[int] = None
+    try:
+        entries = await fetch_schedule_entries(lang)
+        sched = find_schedule_for_anime(entries, info.anilist_id, info.title, info.episode)
+        if sched is not None and sched.episode > info.episode:
+            next_airing_at = sched.airing_at
+            scheduled_ep = sched.episode
+    except Exception as exc:
+        logger.warning("Schedule lookup failed while adding %s: %s", url, exc)
+
     is_new = store.upsert_watch_item(
         {
             "key": key,
             "url": url,
             "title": info.title,
+            "anilist_id": info.anilist_id,
             "last_season": info.season,
             "last_episode": info.episode,
+            "next_airing_at": next_airing_at,
+            "scheduled_episode": scheduled_ep,
+            "pending_post": None,
             "added_at": now_str,
             "last_checked_at": now_str,
         }
     )
+    wake_watcher()
 
     token = uuid.uuid4().hex[:10]
     PENDING_WATCH_POSTS[token] = info
+
+    if next_airing_at is not None and scheduled_ep is not None:
+        rem = next_airing_at - now_ts
+        if rem > 0:
+            sched_line = f"🗓 <b>Next Episode (Ep {scheduled_ep:02d}):</b> Airs in <code>{format_duration(rem)}</code>"
+        else:
+            sched_line = f"🗓 <b>Next Episode (Ep {scheduled_ep:02d}):</b> Due now — monitoring site"
+    else:
+        sched_line = "🗓 <b>Schedule:</b> Not in this week's schedule yet (monitoring automatically)"
 
     action_text = "Added to Auto-Post Watchlist!" if is_new else "Updated in Auto-Post Watchlist!"
     text = (
         f"👀 <b>{action_text}</b>\n"
         f"🎬 <b>Title:</b> {html.escape(info.title)}\n"
         f"📺 <b>Current Baseline:</b> S{info.season:02d}E{info.episode:02d}\n"
-        f"⏱ <b>Check Interval:</b> Every <code>{store.watch_interval}s</code>\n\n"
-        f"Whenever Episode {info.episode + 1}+ appears on AniHome, I will automatically post it to your channel."
+        f"{sched_line}\n"
+        f"⏱ <b>Post Delay:</b> <code>{html.escape(format_duration(store.post_delay))}</code> after episode detected"
     )
     keyboard = _back_home_keyboard(
         [[InlineKeyboardButton(text="📤 Post Current Ep Now", callback_data=f"watchpost:{token}", style="primary")]]
@@ -431,6 +499,7 @@ async def cmd_unwatch(update: Update, context: ContextTypes.DEFAULT_TYPE) -> Non
         )
         return
 
+    wake_watcher()
     await update.effective_message.reply_text(
         f"🗑 Removed <b>{html.escape(str(removed.get('title') or removed.get('key')))}</b> from watchlist.",
         parse_mode=ParseMode.HTML,
@@ -442,12 +511,18 @@ def _format_check_result(result: dict) -> str:
     lines = [
         "✅ <b>Watchlist Check Complete</b>",
         f"🔍 <b>Checked:</b> {result['checked']}",
-        f"📤 <b>New Episodes Posted:</b> {len(result['posted'])}",
+        f"📤 <b>Posted Now:</b> {len(result['posted'])}",
+        f"⏳ <b>Scheduled (Delay Wait):</b> {len(result.get('scheduled', []))}",
     ]
     for post in result["posted"]:
         color_name = STYLE_LABELS.get(post["style"], post["style"])
         lines.append(
             f"  • <b>{html.escape(post['title'])}</b> — S{post['season']:02d}E{post['episode']:02d} ({color_name} button)"
+        )
+    for sched in result.get("scheduled", []):
+        lines.append(
+            f"  • ⏳ <b>{html.escape(sched['title'])}</b> — S{sched['season']:02d}E{sched['episode']:02d} "
+            f"(posting in {format_duration(sched['remaining'])})"
         )
     if result["errors"]:
         lines.append(f"⚠️ <b>Errors:</b> <code>{html.escape('; '.join(result['errors']))}</code>")
@@ -469,39 +544,46 @@ async def cmd_checknow(update: Update, context: ContextTypes.DEFAULT_TYPE) -> No
         )
         return
 
-    status_msg = await update.effective_message.reply_text("🔄 Checking all watched anime for new episodes...")
-    result = await check_watchlist_once(context.bot, store, notify_owner=False)
+    status_msg = await update.effective_message.reply_text("🔄 Checking AniHome schedule & anime pages now...")
+    result = await check_watchlist_once(context.bot, store, notify_owner=False, force_site_check=True)
+    wake_watcher()
     kb = _back_home_keyboard([[InlineKeyboardButton("📋 View Watchlist", callback_data="menu:watchlist")]])
     await status_msg.edit_text(_format_check_result(result), parse_mode=ParseMode.HTML, reply_markup=kb)
 
 
-async def cmd_interval(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+async def cmd_delay(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     if await _reject_if_not_owner(update):
         return
     _clear_pending_action(context)
     store: SettingsStore = context.bot_data["store"]
     raw = " ".join(context.args).strip()
-    if not raw or not raw.isdigit():
-        kb = _build_interval_keyboard()
+    if not raw:
         await update.effective_message.reply_text(
-            f"⏱ Current check interval: <code>{store.watch_interval}s</code>\nChoose a preset below:",
+            f"⏱ <b>Post Delay</b>\n\n"
+            f"Current: <code>{html.escape(format_duration(store.post_delay))}</code>\n"
+            "After a new episode is detected on AniHome, the bot waits this long before posting to your channel.\n\n"
+            "Choose a preset or tap <b>✏️ Custom Time</b>:",
             parse_mode=ParseMode.HTML,
-            reply_markup=kb,
+            reply_markup=_build_delay_keyboard(),
         )
         return
 
-    updated = store.set_watch_interval(int(raw))
+    parsed = parse_duration_seconds(raw)
+    if parsed is None:
+        await update.effective_message.reply_text(
+            "❌ Invalid time format. Examples: <code>0</code>, <code>30s</code>, <code>5m</code>, <code>1h</code>, <code>1h 30m</code>",
+            parse_mode=ParseMode.HTML,
+            reply_markup=_build_delay_keyboard(),
+        )
+        return
+
+    updated = store.set_post_delay(parsed)
+    wake_watcher()
     await update.effective_message.reply_text(
-        f"✅ Auto-post check interval updated to <code>{updated}s</code>.",
+        f"✅ Post delay updated to <code>{html.escape(format_duration(updated))}</code>.",
         parse_mode=ParseMode.HTML,
         reply_markup=_back_home_keyboard(),
     )
-
-
-def _build_interval_keyboard() -> InlineKeyboardMarkup:
-    row1 = [InlineKeyboardButton(label, callback_data=f"interval:{secs}") for label, secs in INTERVAL_PRESETS[:3]]
-    row2 = [InlineKeyboardButton(label, callback_data=f"interval:{secs}") for label, secs in INTERVAL_PRESETS[3:]]
-    return _back_home_keyboard([row1, row2])
 
 
 async def _handle_anime_request(
@@ -668,6 +750,25 @@ async def handle_text_message(update: Update, context: ContextTypes.DEFAULT_TYPE
         )
         return
 
+    if pending == "setdelay":
+        parsed = parse_duration_seconds(text)
+        if parsed is None:
+            await msg.reply_text(
+                "❌ Invalid time format.\nExamples: <code>0</code> (instant), <code>30s</code>, <code>5m</code>, <code>1h</code>, <code>1h 30m</code>",
+                parse_mode=ParseMode.HTML,
+                reply_markup=_back_home_keyboard(),
+            )
+            return
+        _clear_pending_action(context)
+        updated = store.set_post_delay(parsed)
+        wake_watcher()
+        await msg.reply_text(
+            f"✅ Post delay updated to <code>{html.escape(format_duration(updated))}</code>.",
+            parse_mode=ParseMode.HTML,
+            reply_markup=_back_home_keyboard(),
+        )
+        return
+
     if pending == "watch":
         _clear_pending_action(context)
         await _add_to_watchlist(update, context, text)
@@ -722,8 +823,8 @@ async def _handle_menu_callback(update: Update, context: ContextTypes.DEFAULT_TY
             context.user_data["pending_action"] = "watch"
         await query.edit_message_text(
             "👀 <b>Add Anime to Auto-Post Watchlist</b>\n\n"
-            "Send the <code>anihome.org</code> anime link now. Whenever a new episode arrives on AniHome, "
-            "it will be posted automatically to your channel!",
+            "Send the <code>anihome.org</code> anime link now. The bot checks AniHome's airing schedule, "
+            "detects when the new episode arrives, waits your Post Delay, and auto-posts to your channel!",
             parse_mode=ParseMode.HTML,
             reply_markup=_back_home_keyboard(),
         )
@@ -743,8 +844,9 @@ async def _handle_menu_callback(update: Update, context: ContextTypes.DEFAULT_TY
             )
             await query.edit_message_text("📭 Watchlist is empty. Add an anime first!", reply_markup=kb)
             return
-        await query.edit_message_text("🔄 Checking all watched anime for new episodes...")
-        result = await check_watchlist_once(context.bot, store, notify_owner=False)
+        await query.edit_message_text("🔄 Checking AniHome schedule & anime pages now...")
+        result = await check_watchlist_once(context.bot, store, notify_owner=False, force_site_check=True)
+        wake_watcher()
         kb = _back_home_keyboard([[InlineKeyboardButton("📋 View Watchlist", callback_data="menu:watchlist")]])
         await query.edit_message_text(_format_check_result(result), parse_mode=ParseMode.HTML, reply_markup=kb)
         return
@@ -820,13 +922,30 @@ async def _handle_menu_callback(update: Update, context: ContextTypes.DEFAULT_TY
         )
         return
 
-    if action == "setinterval":
+    if action == "setdelay":
         _clear_pending_action(context)
         await query.edit_message_text(
-            f"⏱ <b>Auto-Post Check Interval</b>\n\nCurrent: <code>{store.watch_interval}s</code>\n"
-            "Tap a preset below to update:",
+            f"⏱ <b>Auto-Post Delay</b>\n\n"
+            f"Current: <code>{html.escape(format_duration(store.post_delay))}</code>\n"
+            "When a new episode arrives on AniHome and gets detected, the bot waits this long before posting to your channel.\n\n"
+            "Choose a preset or tap <b>✏️ Custom Time</b>:",
             parse_mode=ParseMode.HTML,
-            reply_markup=_build_interval_keyboard(),
+            reply_markup=_build_delay_keyboard(),
+        )
+        return
+
+    if action == "customdelay":
+        if context.user_data is not None:
+            context.user_data["pending_action"] = "setdelay"
+        await query.edit_message_text(
+            "✏️ <b>Custom Post Delay</b>\n\n"
+            "Send how long to wait after detecting a new episode before posting:\n"
+            "• <code>0</code> or <code>instant</code> — Post immediately\n"
+            "• <code>45s</code> — 45 seconds\n"
+            "• <code>12m</code> — 12 minutes\n"
+            "• <code>1h 30m</code> — 1 hour 30 minutes",
+            parse_mode=ParseMode.HTML,
+            reply_markup=_back_home_keyboard(),
         )
         return
 
@@ -851,11 +970,13 @@ async def handle_callback(update: Update, context: ContextTypes.DEFAULT_TYPE) ->
         await _handle_menu_callback(update, context, value)
         return
 
-    if prefix == "interval":
+    if prefix == "delay":
         if value.isdigit():
-            updated = store.set_watch_interval(int(value))
+            updated = store.set_post_delay(int(value))
+            wake_watcher()
             await query.edit_message_text(
-                f"✅ Auto-post check interval updated to <code>{updated}s</code>.",
+                f"✅ Post delay updated to <code>{html.escape(format_duration(updated))}</code>.\n"
+                "New episodes detected on AniHome will auto-post after this delay.",
                 parse_mode=ParseMode.HTML,
                 reply_markup=_back_home_keyboard(),
             )
@@ -863,6 +984,7 @@ async def handle_callback(update: Update, context: ContextTypes.DEFAULT_TYPE) ->
 
     if prefix == "unwatch":
         removed = store.remove_watch_item(value)
+        wake_watcher()
         text, kb = _build_watchlist_view(store)
         if removed:
             title = html.escape(str(removed.get("title") or removed.get("key") or "Anime"))
@@ -968,7 +1090,7 @@ def build_application(store: SettingsStore) -> Application:
     app.add_handler(CommandHandler(["watchlist", "watching"], cmd_watchlist))
     app.add_handler(CommandHandler(["unwatch", "remove"], cmd_unwatch))
     app.add_handler(CommandHandler("checknow", cmd_checknow))
-    app.add_handler(CommandHandler("interval", cmd_interval))
+    app.add_handler(CommandHandler(["delay", "interval"], cmd_delay))
     app.add_handler(CallbackQueryHandler(handle_callback))
     app.add_handler(
         MessageHandler(

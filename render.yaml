@@ -19,7 +19,9 @@ services:
         value: "true"
       - key: ANIHOME_API_BASE
         value: https://anihome.onrender.com
-      - key: WATCH_INTERVAL_SECONDS
+      - key: POST_DELAY_SECONDS
         value: "300"
+      - key: SCHEDULE_POLL_FALLBACK_SECONDS
+        value: "120"
       - key: MONGO_URI
         sync: false

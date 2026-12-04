@@ -1,0 +1,113 @@
+import json
+import os
+from pathlib import Path
+import sys
+import unittest
+
+PROJECT_ROOT = Path(__file__).resolve().parent.parent
+sys.path.insert(0, str(PROJECT_ROOT))
+
+import config  # noqa: E402
+from formatter import format_caption, truncate_telegram_html  # noqa: E402
+from scraper import (  # noqa: E402
+    AnimeInfo,
+    _compute_season_and_episode,
+    extract_anihome_url,
+    extract_overrides,
+    parse_anihome_path,
+    parse_html_fallback,
+)
+
+
+class ScraperTests(unittest.TestCase):
+    def test_extract_url_and_path(self) -> None:
+        msg = "Post this https://anime.anihome.org/hin/anime/hello-i-am-a-witch-and-my-crush-wants-me-to-make-a-love-potion-hindi-subbed!"
+        url = extract_anihome_url(msg)
+        self.assertEqual(
+            url,
+            "https://anime.anihome.org/hin/anime/hello-i-am-a-witch-and-my-crush-wants-me-to-make-a-love-potion-hindi-subbed",
+        )
+        lang, slug, label = parse_anihome_path(url)
+        self.assertEqual(lang, "hin")
+        self.assertEqual(slug, "hello-i-am-a-witch-and-my-crush-wants-me-to-make-a-love-potion-hindi-subbed")
+        self.assertEqual(label, "Hindi Subbed")
+
+    def test_extract_overrides(self) -> None:
+        url = "https://anime.anihome.org/eng/anime/solo-leveling-english-subbed"
+        self.assertEqual(extract_overrides(f"{url} S02E08", url), (2, 8))
+        self.assertEqual(extract_overrides(f"{url} ep 5", url), (None, 5))
+        q_url = f"{url}?season=3&ep=12"
+        self.assertEqual(extract_overrides(q_url, q_url), (3, 12))
+
+    def test_compute_season_and_episode_multi_season(self) -> None:
+        data = {"season": "FALL", "latestAiredEpisode": 9}
+        episodes = [
+            {"season": 1, "number": 1},
+            {"season": 1, "number": 12},
+            {"season": 2, "number": 1},
+            {"season": 2, "number": 2},
+            {"season": 2, "number": 3},
+            {"season": 2, "number": 4},
+        ]
+        season, ep, ep_range, total = _compute_season_and_episode(
+            data, episodes, "Some Anime", None, None
+        )
+        self.assertEqual(season, 2)
+        self.assertEqual(ep, 4)
+        self.assertEqual(ep_range, "01 - 04")
+        self.assertEqual(total, 4)
+
+    def test_html_fallback_parsing(self) -> None:
+        sample_html = """
+        <!doctype html>
+        <html><head>
+        <meta property="og:title" content="Test &amp; Witch (Hindi Subbed) Watch Online in HD | AniHome" />
+        <meta property="og:image" content="https://example.com/poster.jpg" />
+        <script type="application/ld+json">
+        {"@context":"https://schema.org","@type":"TVSeries","name":"Test & Witch Season 2","image":"https://example.com/poster.jpg","genre":["Fantasy","Romance"],"startDate":"2026","numberOfEpisodes":12}
+        </script>
+        </head><body>
+        <ul class="seo-facts"><li><strong>Status:</strong> Airing</li></ul>
+        </body></html>
+        """
+        info = parse_html_fallback(sample_html, "https://anime.anihome.org/hin/anime/test-witch", "Hindi Subbed")
+        self.assertEqual(info.title, "Test & Witch Season 2")
+        self.assertEqual(info.season, 2)
+        self.assertEqual(info.episode, 12)
+        self.assertEqual(info.poster_url, "https://example.com/poster.jpg")
+        self.assertEqual(info.genres, ["Fantasy", "Romance"])
+        self.assertEqual(info.status, "Airing")
+
+
+class FormatterTests(unittest.TestCase):
+    def test_format_caption_escapes_html(self) -> None:
+        info = AnimeInfo(
+            title="Fate/Zero <Special> & More",
+            season=1,
+            episode=9,
+            episodes_range="01 - 09",
+            total_episodes=9,
+            poster_url="https://example.com/p.jpg",
+            genres=["Action", "Fantasy"],
+            year="2026",
+            status="Airing",
+            rating="8.1",
+            language="Hindi Subbed",
+            release_season="Fall",
+            page_url="https://anime.anihome.org/hin/anime/fate-zero",
+        )
+        rendered = format_caption(config.DEFAULT_CAPTION_TEMPLATE, info)
+        self.assertIn("<b>Fate/Zero &lt;Special&gt; &amp; More</b>", rendered)
+        self.assertIn("<b>Season:</b> 01", rendered)
+        self.assertIn("<b>Episode:</b> 09", rendered)
+        self.assertIn("Hindi Subbed", rendered)
+
+    def test_truncate_balances_tags(self) -> None:
+        long_html = "<b>" + ("A" * 1100) + "</b>"
+        out = truncate_telegram_html(long_html, max_len=1024)
+        self.assertLessEqual(len(out), 1024)
+        self.assertTrue(out.endswith("...</b>"))
+
+
+if __name__ == "__main__":
+    unittest.main()

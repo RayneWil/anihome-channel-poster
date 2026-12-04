@@ -1,0 +1,23 @@
+services:
+  - type: web
+    name: anihome-channel-poster
+    runtime: python
+    plan: free
+    buildCommand: pip install -r requirements.txt
+    startCommand: python main.py
+    healthCheckPath: /health
+    envVars:
+      - key: BOT_TOKEN
+        sync: false
+      - key: OWNER_ID
+        sync: false
+      - key: CHANNEL_ID
+        sync: false
+      - key: BUTTON_TEXT
+        value: Watch Now
+      - key: AUTO_POST
+        value: "true"
+      - key: ANIHOME_API_BASE
+        value: https://anihome.onrender.com
+      - key: MONGO_URI
+        sync: false

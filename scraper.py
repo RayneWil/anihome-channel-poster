@@ -1,0 +1,406 @@
+from dataclasses import dataclass
+import html
+import json
+import logging
+import re
+from typing import Any, Optional
+from urllib.parse import parse_qs, unquote, urlparse
+
+from bs4 import BeautifulSoup
+import httpx
+
+import config
+
+logger = logging.getLogger(__name__)
+
+ANIHOME_URL_RE = re.compile(
+    r"https?://(?:[a-z0-9-]+\.)?anihome\.org/[^\s<>\"']+",
+    re.IGNORECASE,
+)
+
+SEASON_TEXT_RE = re.compile(
+    r"(?:\bseason\s*(\d+)|\b(\d+)(?:st|nd|rd|th)\s+season\b|\bs(\d{1,2})\b)",
+    re.IGNORECASE,
+)
+
+HINT_SE_RE = re.compile(r"\bS(\d{1,2})\s*E(\d{1,4})\b", re.IGNORECASE)
+HINT_EP_RE = re.compile(r"\b(?:ep|episode)\s*[:#-]?\s*(\d{1,4})\b", re.IGNORECASE)
+HINT_SEASON_RE = re.compile(r"\b(?:season|s)\s*[:#-]?\s*(\d{1,2})\b", re.IGNORECASE)
+
+USER_AGENT = (
+    "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
+    "AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
+)
+
+
+@dataclass
+class AnimeInfo:
+    title: str
+    season: int
+    episode: int
+    episodes_range: str
+    total_episodes: int
+    poster_url: str
+    genres: list[str]
+    year: str
+    status: str
+    rating: str
+    language: str
+    release_season: str
+    page_url: str
+
+
+def extract_anihome_url(text: str) -> Optional[str]:
+    """Extracts the first anihome.org URL from a user message."""
+    if not text:
+        return None
+    match = ANIHOME_URL_RE.search(text)
+    if not match:
+        return None
+    return match.group(0).rstrip(".,);!?")
+
+
+def extract_overrides(text: str, url: str) -> tuple[Optional[int], Optional[int]]:
+    """Extracts optional season/episode overrides from URL query params or message text."""
+    season_override: Optional[int] = None
+    episode_override: Optional[int] = None
+
+    parsed = urlparse(url)
+    qs = parse_qs(parsed.query)
+    for key in ("season", "s"):
+        if key in qs and qs[key]:
+            try:
+                season_override = int(qs[key][0])
+                break
+            except ValueError:
+                pass
+    for key in ("ep", "episode", "e"):
+        if key in qs and qs[key]:
+            try:
+                episode_override = int(qs[key][0])
+                break
+            except ValueError:
+                pass
+
+    remainder = text.replace(url, " ").strip()
+    if remainder:
+        m_se = HINT_SE_RE.search(remainder)
+        if m_se:
+            season_override = int(m_se.group(1))
+            episode_override = int(m_se.group(2))
+        else:
+            m_s = HINT_SEASON_RE.search(remainder)
+            if m_s and season_override is None:
+                season_override = int(m_s.group(1))
+            m_ep = HINT_EP_RE.search(remainder)
+            if m_ep and episode_override is None:
+                episode_override = int(m_ep.group(1))
+
+    return season_override, episode_override
+
+
+def parse_anihome_path(url: str) -> tuple[str, str, str]:
+    """Parses (lang, slug, inferred_language_label) from an AniHome anime URL."""
+    parsed = urlparse(url)
+    parts = [unquote(p) for p in parsed.path.strip("/").split("/") if p]
+
+    lang = "eng"
+    if parts and parts[0].lower() in ("hin", "eng"):
+        lang = parts[0].lower()
+        parts = parts[1:]
+
+    slug = ""
+    if len(parts) >= 2 and parts[0].lower() in ("anime", "page", "blog"):
+        slug = parts[1]
+    elif parts:
+        slug = parts[-1] if parts[-1].lower() != "watch" or len(parts) < 2 else parts[-2]
+
+    lower_slug = slug.lower()
+    if "hindi-dub" in lower_slug:
+        language_label = "Hindi Dubbed"
+    elif lang == "hin" or "hindi-sub" in lower_slug:
+        language_label = "Hindi Subbed"
+    elif "english-dub" in lower_slug:
+        language_label = "English Dubbed"
+    else:
+        language_label = "English Subbed"
+
+    return lang, slug, language_label
+
+
+def _clean_html_title(raw_title: str) -> str:
+    title = html.unescape(raw_title or "").strip()
+    title = re.sub(r"\s*\|\s*AniHome\s*$", "", title, flags=re.IGNORECASE)
+    title = re.sub(r"^Watch\s+", "", title, flags=re.IGNORECASE)
+    title = re.sub(
+        r"\s*(?:\((?:Hindi|English)\s+Sub(?:bed)?\)|–\s*(?:Hindi|English)\s+Subbed\s+Anime)\s*Watch\s+Online.*$",
+        "",
+        title,
+        flags=re.IGNORECASE,
+    )
+    title = re.sub(
+        r"\s*Online\s*\((?:Hindi|English)\s+Sub(?:bed)?\)\s*in\s*HD.*$",
+        "",
+        title,
+        flags=re.IGNORECASE,
+    )
+    title = re.sub(r"\s*–\s*(?:Hindi|English)\s+Subbed\s+Anime\s*$", "", title, flags=re.IGNORECASE)
+    return title.strip()
+
+
+def _infer_season_from_title(title: str) -> int:
+    match = SEASON_TEXT_RE.search(title or "")
+    if not match:
+        return 1
+    for group in match.groups():
+        if group:
+            try:
+                return max(1, int(group))
+            except ValueError:
+                pass
+    return 1
+
+
+def _compute_season_and_episode(
+    data: dict[str, Any],
+    episodes: list[dict[str, Any]],
+    title: str,
+    season_override: Optional[int],
+    episode_override: Optional[int],
+) -> tuple[int, int, str, int]:
+    """Computes (season, latest_episode, episodes_range, total_episodes) from API payload."""
+    valid_eps: list[tuple[int, int]] = []
+    for ep in episodes or []:
+        if not isinstance(ep, dict):
+            continue
+        try:
+            ep_num = int(ep.get("number"))
+        except (TypeError, ValueError):
+            continue
+        try:
+            ep_season = int(ep.get("season") or 1)
+        except (TypeError, ValueError):
+            ep_season = 1
+        valid_eps.append((ep_season, ep_num))
+
+    if season_override is not None:
+        season = max(1, season_override)
+    elif valid_eps:
+        season = max(s for s, _ in valid_eps)
+    else:
+        season = _infer_season_from_title(title)
+
+    season_eps = sorted({n for s, n in valid_eps if s == season})
+    if not season_eps and valid_eps:
+        season_eps = sorted({n for _, n in valid_eps})
+
+    if episode_override is not None:
+        latest_ep = max(1, episode_override)
+    elif season_eps:
+        latest_ep = season_eps[-1]
+    else:
+        try:
+            latest_ep = int(data.get("latestAiredEpisode") or data.get("numberOfEpisodes") or 1)
+        except (TypeError, ValueError):
+            latest_ep = 1
+
+    total_episodes = len(season_eps) if season_eps else max(1, latest_ep)
+
+    if len(season_eps) >= 2:
+        episodes_range = f"{season_eps[0]:02d} - {season_eps[-1]:02d}"
+    elif len(season_eps) == 1:
+        episodes_range = f"{season_eps[0]:02d}"
+    elif latest_ep > 1:
+        episodes_range = f"01 - {latest_ep:02d}"
+    else:
+        episodes_range = f"{latest_ep:02d}"
+
+    return season, latest_ep, episodes_range, total_episodes
+
+
+def parse_html_fallback(
+    page_html: str,
+    page_url: str,
+    language_label: str,
+    season_override: Optional[int] = None,
+    episode_override: Optional[int] = None,
+) -> AnimeInfo:
+    """Parses AniHome SEO prerender HTML tags when the backend API is unavailable."""
+    soup = BeautifulSoup(page_html, "html.parser")
+
+    ld_data: dict[str, Any] = {}
+    for script in soup.find_all("script", attrs={"type": "application/ld+json"}):
+        raw = (script.string or "").strip()
+        if not raw:
+            continue
+        try:
+            parsed = json.loads(raw)
+            if isinstance(parsed, dict) and parsed.get("@type") in ("TVSeries", "Movie", "CreativeWork"):
+                ld_data = parsed
+                break
+        except json.JSONDecodeError:
+            continue
+
+    og_title = soup.find("meta", attrs={"property": "og:title"})
+    h1 = soup.find("h1")
+    title = (
+        str(ld_data.get("name") or "").strip()
+        or _clean_html_title(h1.get_text(" ", strip=True) if h1 else "")
+        or _clean_html_title(og_title.get("content", "") if og_title else "")
+        or _clean_html_title(soup.title.string if soup.title and soup.title.string else "")
+        or "Anime"
+    )
+
+    og_image = soup.find("meta", attrs={"property": "og:image"})
+    tw_image = soup.find("meta", attrs={"name": "twitter:image"})
+    poster_img = soup.find("img", class_="seo-poster")
+    poster_url = (
+        str(ld_data.get("image") or "").strip()
+        or (og_image.get("content", "").strip() if og_image else "")
+        or (tw_image.get("content", "").strip() if tw_image else "")
+        or (poster_img.get("src", "").strip() if poster_img else "")
+    )
+
+    genres = ld_data.get("genre") if isinstance(ld_data.get("genre"), list) else []
+    genres = [str(g).strip() for g in genres if str(g).strip()]
+    if not genres:
+        genre_p = soup.find("p", class_="seo-genres")
+        if genre_p:
+            genres = [sp.get_text(strip=True) for sp in genre_p.find_all("span") if sp.get_text(strip=True)]
+
+    num_eps = ld_data.get("numberOfEpisodes")
+    year = str(ld_data.get("startDate") or "").strip()
+    rating = ""
+    if isinstance(ld_data.get("aggregateRating"), dict):
+        rating = str(ld_data["aggregateRating"].get("ratingValue") or "").strip()
+
+    status = ""
+    for li in soup.select(".seo-facts li"):
+        txt = li.get_text(" ", strip=True)
+        if txt.lower().startswith("status:"):
+            status = txt.split(":", 1)[1].strip()
+        elif txt.lower().startswith("release year:") and not year:
+            year = txt.split(":", 1)[1].strip()
+        elif txt.lower().startswith("episode entries:") and not num_eps:
+            try:
+                num_eps = int(txt.split(":", 1)[1].strip())
+            except ValueError:
+                pass
+        elif txt.lower().startswith("rating:") and not rating:
+            rating = txt.split(":", 1)[1].strip()
+
+    fake_data = {"numberOfEpisodes": num_eps}
+    season, episode, episodes_range, total_episodes = _compute_season_and_episode(
+        fake_data, [], title, season_override, episode_override
+    )
+
+    return AnimeInfo(
+        title=title,
+        season=season,
+        episode=episode,
+        episodes_range=episodes_range,
+        total_episodes=total_episodes,
+        poster_url=poster_url,
+        genres=genres,
+        year=year or "N/A",
+        status=status or "N/A",
+        rating=rating or "N/A",
+        language=language_label,
+        release_season="N/A",
+        page_url=page_url,
+    )
+
+
+async def fetch_anime_info(
+    url: str,
+    season_override: Optional[int] = None,
+    episode_override: Optional[int] = None,
+) -> AnimeInfo:
+    """Fetches anime title, season, episode, and poster from AniHome API with HTML fallback."""
+    lang, slug, language_label = parse_anihome_path(url)
+    if not slug:
+        raise ValueError("Could not extract anime slug from the provided AniHome URL.")
+
+    headers = {"User-Agent": USER_AGENT, "Accept": "application/json, text/html"}
+    timeout = httpx.Timeout(config.REQUEST_TIMEOUT, connect=15.0)
+
+    async with httpx.AsyncClient(timeout=timeout, follow_redirects=True, headers=headers) as client:
+        api_url = f"{config.ANIHOME_API_BASE}/api/anime/{slug}?lang={lang}"
+        api_data: Optional[dict[str, Any]] = None
+
+        for attempt in range(2):
+            try:
+                resp = await client.get(api_url)
+                if resp.status_code == 200:
+                    payload = resp.json()
+                    if isinstance(payload, dict) and (payload.get("title") or payload.get("id")):
+                        api_data = payload
+                        break
+                elif resp.status_code == 404:
+                    break
+            except httpx.HTTPError as exc:
+                logger.warning("AniHome API attempt %d failed for %s: %s", attempt + 1, slug, exc)
+
+        if api_data is not None:
+            episodes = api_data.get("episodes") if isinstance(api_data.get("episodes"), list) else []
+            if not episodes and api_data.get("id"):
+                try:
+                    ep_resp = await client.get(
+                        f"{config.ANIHOME_API_BASE}/api/anime/{api_data['id']}/episodes?lang={lang}"
+                    )
+                    if ep_resp.status_code == 200:
+                        ep_payload = ep_resp.json()
+                        if isinstance(ep_payload, list):
+                            episodes = ep_payload
+                        elif isinstance(ep_payload, dict) and isinstance(ep_payload.get("episodes"), list):
+                            episodes = ep_payload["episodes"]
+                except httpx.HTTPError as exc:
+                    logger.warning("Secondary episodes fetch failed: %s", exc)
+
+            title = str(api_data.get("title") or api_data.get("englishTitle") or slug).strip()
+            poster_url = str(api_data.get("poster") or api_data.get("cover") or api_data.get("image") or "").strip()
+            season, episode, episodes_range, total_episodes = _compute_season_and_episode(
+                api_data, episodes, title, season_override, episode_override
+            )
+
+            genres = api_data.get("genres") if isinstance(api_data.get("genres"), list) else []
+            genres = [str(g).strip() for g in genres if str(g).strip()]
+            release_season = str(api_data.get("season") or "").strip()
+            release_season = release_season.title() if release_season else "N/A"
+
+            if not poster_url:
+                # Try page HTML just for og:image if missing in API payload
+                try:
+                    page_resp = await client.get(url)
+                    if page_resp.status_code == 200:
+                        fb = parse_html_fallback(page_resp.text, url, language_label)
+                        poster_url = fb.poster_url
+                except httpx.HTTPError:
+                    pass
+
+            return AnimeInfo(
+                title=title,
+                season=season,
+                episode=episode,
+                episodes_range=episodes_range,
+                total_episodes=total_episodes,
+                poster_url=poster_url,
+                genres=genres,
+                year=str(api_data.get("year") or "N/A"),
+                status=str(api_data.get("status") or "N/A"),
+                rating=str(api_data.get("rating") or "N/A"),
+                language=language_label,
+                release_season=release_season,
+                page_url=url,
+            )
+
+        # Fallback: parse HTML page directly
+        page_resp = await client.get(url)
+        page_resp.raise_for_status()
+        return parse_html_fallback(
+            page_resp.text,
+            url,
+            language_label,
+            season_override=season_override,
+            episode_override=episode_override,
+        )

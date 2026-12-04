@@ -14,6 +14,7 @@ from scraper import (  # noqa: E402
     _compute_season_and_episode,
     extract_anihome_url,
     extract_overrides,
+    extract_season_from_title,
     parse_anihome_path,
     parse_html_fallback,
 )
@@ -71,12 +72,40 @@ class ScraperTests(unittest.TestCase):
         </body></html>
         """
         info = parse_html_fallback(sample_html, "https://anime.anihome.org/hin/anime/test-witch", "Hindi Subbed")
-        self.assertEqual(info.title, "Test & Witch Season 2")
+        self.assertEqual(info.title, "Test & Witch")
         self.assertEqual(info.season, 2)
         self.assertEqual(info.episode, 12)
         self.assertEqual(info.poster_url, "https://example.com/poster.jpg")
         self.assertEqual(info.genres, ["Fantasy", "Romance"])
         self.assertEqual(info.status, "Airing")
+
+    def test_extract_season_from_title_variants(self) -> None:
+        cases = [
+            ("Black Clover Season 2", ("Black Clover", 2)),
+            ("Jujutsu Kaisen 2nd Season", ("Jujutsu Kaisen", 2)),
+            ("My Hero Academia (Season 7)", ("My Hero Academia", 7)),
+            ("Solo Leveling Season 2: Arise from the Shadow", ("Solo Leveling: Arise from the Shadow", 2)),
+            ("Attack on Titan S03", ("Attack on Titan", 3)),
+            ("Re:ZERO -Starting Life in Another World- Season 3", ("Re:ZERO -Starting Life in Another World-", 3)),
+            ("Attack on Titan Final Season", ("Attack on Titan Final Season", None)),
+            ("Hello, I am a Witch and my Crush Wants me to Make a Love Potion!", ("Hello, I am a Witch and my Crush Wants me to Make a Love Potion!", None)),
+        ]
+        for raw, expected in cases:
+            with self.subTest(raw=raw):
+                self.assertEqual(extract_season_from_title(raw), expected)
+
+    def test_title_season_overrides_default_episode_season_1(self) -> None:
+        clean_title, title_season = extract_season_from_title("Black Clover Season 2")
+        self.assertEqual(clean_title, "Black Clover")
+        self.assertEqual(title_season, 2)
+        episodes = [{"season": 1, "number": i} for i in range(1, 10)]
+        season, ep, ep_range, total = _compute_season_and_episode(
+            {"season": "FALL"}, episodes, clean_title, None, None, title_season=title_season
+        )
+        self.assertEqual(season, 2)
+        self.assertEqual(ep, 9)
+        self.assertEqual(ep_range, "01 - 09")
+        self.assertEqual(total, 9)
 
 
 class FormatterTests(unittest.TestCase):

@@ -18,8 +18,16 @@ ANIHOME_URL_RE = re.compile(
     re.IGNORECASE,
 )
 
-SEASON_TEXT_RE = re.compile(
-    r"(?:\bseason\s*(\d+)|\b(\d+)(?:st|nd|rd|th)\s+season\b|\bs(\d{1,2})\b)",
+SEASON_BRACKET_RE = re.compile(
+    r"\s*[\(\[]\s*(?:season\s*0*(\d+)|0*(\d+)(?:st|nd|rd|th)\s+season|s0*([1-9]\d?))\s*[\)\]]",
+    re.IGNORECASE,
+)
+SEASON_MID_RE = re.compile(
+    r"(?<=.)\s*(?:\bseason\s*0*(\d+)|\b0*(\d+)(?:st|nd|rd|th)\s+season)\b\s*(?=[:\-–—|])",
+    re.IGNORECASE,
+)
+SEASON_END_RE = re.compile(
+    r"(?:\s+[\-–—]\s*|\s*[:,|]\s*|\s+)(?:\bseason\s*0*(\d+)|\b0*(\d+)(?:st|nd|rd|th)\s+season|\bs0*([1-9]\d?))\s*$",
     re.IGNORECASE,
 )
 
@@ -148,17 +156,40 @@ def _clean_html_title(raw_title: str) -> str:
     return title.strip()
 
 
-def _infer_season_from_title(title: str) -> int:
-    match = SEASON_TEXT_RE.search(title or "")
-    if not match:
-        return 1
-    for group in match.groups():
-        if group:
-            try:
-                return max(1, int(group))
-            except ValueError:
-                pass
-    return 1
+def extract_season_from_title(title: str) -> tuple[str, Optional[int]]:
+    """Extracts an explicit season number from an anime title and returns (clean_title, season)."""
+    raw = (title or "").strip()
+    if not raw:
+        return raw, None
+
+    detected: Optional[int] = None
+    cleaned = raw
+
+    def _first_int(match: re.Match[str]) -> Optional[int]:
+        for grp in match.groups():
+            if grp:
+                try:
+                    return max(1, int(grp))
+                except ValueError:
+                    pass
+        return None
+
+    for pattern, repl in (
+        (SEASON_BRACKET_RE, " "),
+        (SEASON_MID_RE, ""),
+        (SEASON_END_RE, ""),
+    ):
+        m = pattern.search(cleaned)
+        if m:
+            val = _first_int(m)
+            if val is not None:
+                detected = val
+            cleaned = pattern.sub(repl, cleaned, count=1)
+
+    cleaned = re.sub(r"\s{2,}", " ", cleaned).strip()
+    if not cleaned:
+        cleaned = raw
+    return cleaned, detected
 
 
 def _compute_season_and_episode(
@@ -167,6 +198,7 @@ def _compute_season_and_episode(
     title: str,
     season_override: Optional[int],
     episode_override: Optional[int],
+    title_season: Optional[int] = None,
 ) -> tuple[int, int, str, int]:
     """Computes (season, latest_episode, episodes_range, total_episodes) from API payload."""
     valid_eps: list[tuple[int, int]] = []
@@ -183,12 +215,19 @@ def _compute_season_and_episode(
             ep_season = 1
         valid_eps.append((ep_season, ep_num))
 
+    if title_season is None:
+        _, title_season = extract_season_from_title(title)
+
+    max_ep_season = max((s for s, _ in valid_eps), default=1)
+
     if season_override is not None:
         season = max(1, season_override)
+    elif title_season is not None:
+        season = max(title_season, max_ep_season)
     elif valid_eps:
-        season = max(s for s, _ in valid_eps)
+        season = max_ep_season
     else:
-        season = _infer_season_from_title(title)
+        season = 1
 
     season_eps = sorted({n for s, n in valid_eps if s == season})
     if not season_eps and valid_eps:
@@ -290,12 +329,13 @@ def parse_html_fallback(
             rating = txt.split(":", 1)[1].strip()
 
     fake_data = {"numberOfEpisodes": num_eps}
+    clean_title, title_season = extract_season_from_title(title)
     season, episode, episodes_range, total_episodes = _compute_season_and_episode(
-        fake_data, [], title, season_override, episode_override
+        fake_data, [], clean_title, season_override, episode_override, title_season=title_season
     )
 
     return AnimeInfo(
-        title=title,
+        title=clean_title,
         season=season,
         episode=episode,
         episodes_range=episodes_range,
@@ -357,10 +397,16 @@ async def fetch_anime_info(
                 except httpx.HTTPError as exc:
                     logger.warning("Secondary episodes fetch failed: %s", exc)
 
-            title = str(api_data.get("title") or api_data.get("englishTitle") or slug).strip()
+            raw_title = str(api_data.get("title") or api_data.get("englishTitle") or slug).strip()
+            title, title_season = extract_season_from_title(raw_title)
             poster_url = str(api_data.get("poster") or api_data.get("cover") or api_data.get("image") or "").strip()
             season, episode, episodes_range, total_episodes = _compute_season_and_episode(
-                api_data, episodes, title, season_override, episode_override
+                api_data,
+                episodes,
+                title,
+                season_override,
+                episode_override,
+                title_season=title_season,
             )
 
             genres = api_data.get("genres") if isinstance(api_data.get("genres"), list) else []

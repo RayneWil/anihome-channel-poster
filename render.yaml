@@ -18,7 +18,7 @@ services:
       - key: AUTO_POST
         value: "true"
       - key: ANIHOME_API_BASE
-        value: https://anihome.onrender.com
+        value: https://anihome-vcr2.onrender.com
       - key: POST_DELAY_SECONDS
         value: "300"
       - key: SCHEDULE_POLL_FALLBACK_SECONDS

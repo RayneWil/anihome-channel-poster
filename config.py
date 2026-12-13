@@ -30,7 +30,7 @@ BOT_TOKEN: str = os.getenv("BOT_TOKEN", "").strip()
 OWNER_IDS: list[int] = _parse_id_list(os.getenv("OWNER_ID", ""))
 DEFAULT_CHANNEL_IDS: list[str] = _parse_channel_list(os.getenv("CHANNEL_ID", ""))
 
-ANIHOME_API_BASE: str = os.getenv("ANIHOME_API_BASE", "https://anihome.onrender.com").rstrip("/")
+ANIHOME_API_BASE: str = os.getenv("ANIHOME_API_BASE", "https://anihome-vcr2.onrender.com").rstrip("/")
 DEFAULT_BUTTON_TEXT: str = os.getenv("BUTTON_TEXT", "Watch Now").strip() or "Watch Now"
 AUTO_POST_DEFAULT: bool = os.getenv("AUTO_POST", "true").strip().lower() in ("true", "1", "yes")
 

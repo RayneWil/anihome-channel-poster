@@ -4,7 +4,7 @@ import json
 import logging
 import re
 from typing import Any, Optional
-from urllib.parse import parse_qs, unquote, urlparse
+from urllib.parse import parse_qs, quote_plus, unquote, urlparse
 
 from bs4 import BeautifulSoup
 import httpx
@@ -39,6 +39,64 @@ USER_AGENT = (
     "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
     "AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
 )
+
+_RUNTIME_API_BASE: Optional[str] = None
+_BUNDLE_SRC_RE = re.compile(r'src="(/assets/index-[^"]+\.js)"')
+_API_ORIGIN_RE = re.compile(r'https://anihome[a-z0-9-]*\.onrender\.com', re.IGNORECASE)
+
+
+def get_api_base() -> str:
+    return (_RUNTIME_API_BASE or config.ANIHOME_API_BASE).rstrip("/")
+
+
+async def discover_anihome_api_base(client: httpx.AsyncClient) -> Optional[str]:
+    """Discovers the active AniHome backend URL from the live frontend JS bundle."""
+    global _RUNTIME_API_BASE
+    try:
+        home_resp = await client.get("https://anime.anihome.org/", headers={"Accept": "text/html"})
+        if home_resp.status_code != 200:
+            return None
+        bundle_match = _BUNDLE_SRC_RE.search(home_resp.text)
+        if not bundle_match:
+            return None
+        bundle_url = "https://anime.anihome.org" + bundle_match.group(1)
+        bundle_resp = await client.get(bundle_url)
+        if bundle_resp.status_code != 200:
+            return None
+        api_match = _API_ORIGIN_RE.search(bundle_resp.text)
+        if not api_match:
+            return None
+        discovered = api_match.group(0).rstrip("/")
+        if discovered and discovered != get_api_base():
+            logger.info("Auto-discovered AniHome backend URL: %s", discovered)
+            _RUNTIME_API_BASE = discovered
+        return discovered
+    except Exception as exc:
+        logger.warning("Failed auto-discovering AniHome backend URL: %s", exc)
+        return None
+
+
+async def _api_get_json(client: httpx.AsyncClient, path: str) -> tuple[int, Any]:
+    """Performs GET on AniHome backend API, auto-discovering a new backend URL on 5xx/network errors."""
+    base = get_api_base()
+    for attempt in range(2):
+        url = f"{base}{path}"
+        try:
+            resp = await client.get(url)
+            if resp.status_code == 200:
+                return 200, resp.json()
+            if resp.status_code == 404:
+                return 404, None
+            logger.warning("AniHome API %s returned HTTP %d", url, resp.status_code)
+        except httpx.HTTPError as exc:
+            logger.warning("AniHome API request failed (%s): %s", url, exc)
+
+        if attempt == 0:
+            discovered = await discover_anihome_api_base(client)
+            if discovered and discovered != base:
+                base = discovered
+                continue
+    return 503, None
 
 
 @dataclass
@@ -308,6 +366,17 @@ def parse_html_fallback(
         or (tw_image.get("content", "").strip() if tw_image else "")
         or (poster_img.get("src", "").strip() if poster_img else "")
     )
+    if poster_url.rstrip("/").lower().endswith("/favicon.jpg"):
+        poster_url = ""
+
+    is_generic_title = (
+        title.lower() in ("anihome", "anime")
+        or title.lower().startswith("anihome -")
+        or "admin panel" in title.lower()
+    )
+    has_prerender = bool(soup.find("meta", attrs={"name": "anihome-prerender"}))
+    if is_generic_title or (not ld_data and not has_prerender):
+        raise ValueError("AniHome page returned generic shell without anime metadata.")
 
     genres = ld_data.get("genre") if isinstance(ld_data.get("genre"), list) else []
     genres = [str(g).strip() for g in genres if str(g).strip()]
@@ -337,6 +406,9 @@ def parse_html_fallback(
         elif txt.lower().startswith("rating:") and not rating:
             rating = txt.split(":", 1)[1].strip()
 
+    if num_eps is None and episode_override is None:
+        raise ValueError("AniHome backend unavailable and HTML fallback had no episode count.")
+
     fake_data = {"numberOfEpisodes": num_eps}
     clean_title, title_season = extract_season_from_title(title)
     season, episode, episodes_range, total_episodes = _compute_season_and_episode(
@@ -360,6 +432,12 @@ def parse_html_fallback(
     )
 
 
+def _clean_slug_for_search(slug: str) -> str:
+    cleaned = re.sub(r"-(?:english|hindi)-(?:subbed|subb|dubbed)(?:-(?:download|watch))?$", "", slug, flags=re.IGNORECASE)
+    cleaned = re.sub(r"-(?:download|watch)$", "", cleaned, flags=re.IGNORECASE)
+    return re.sub(r"[-_]+", " ", cleaned).strip()
+
+
 async def fetch_anime_info(
     url: str,
     season_override: Optional[int] = None,
@@ -374,37 +452,45 @@ async def fetch_anime_info(
     timeout = httpx.Timeout(config.REQUEST_TIMEOUT, connect=15.0)
 
     async with httpx.AsyncClient(timeout=timeout, follow_redirects=True, headers=headers) as client:
-        api_url = f"{config.ANIHOME_API_BASE}/api/anime/{slug}?lang={lang}"
         api_data: Optional[dict[str, Any]] = None
-
-        for attempt in range(2):
-            try:
-                resp = await client.get(api_url)
-                if resp.status_code == 200:
-                    payload = resp.json()
-                    if isinstance(payload, dict) and (payload.get("title") or payload.get("id")):
-                        api_data = payload
-                        break
-                elif resp.status_code == 404:
-                    break
-            except httpx.HTTPError as exc:
-                logger.warning("AniHome API attempt %d failed for %s: %s", attempt + 1, slug, exc)
+        status_code, payload = await _api_get_json(client, f"/api/anime/{slug}?lang={lang}")
+        if status_code == 200 and isinstance(payload, dict) and (payload.get("title") or payload.get("id")):
+            api_data = payload
+        elif status_code == 404:
+            query = _clean_slug_for_search(slug)
+            if query:
+                s_code, s_payload = await _api_get_json(
+                    client, f"/api/anime?q={quote_plus(query)}&lang={lang}&limit=8"
+                )
+                items = s_payload.get("items") if isinstance(s_payload, dict) else []
+                if s_code == 200 and isinstance(items, list) and items:
+                    norm_q = _normalize_title_key(query)
+                    best_id = None
+                    for item in items:
+                        if not isinstance(item, dict) or not item.get("id"):
+                            continue
+                        if _normalize_title_key(str(item.get("title") or "")) == norm_q:
+                            best_id = item["id"]
+                            break
+                    best_id = best_id or items[0].get("id")
+                    if best_id:
+                        d_code, d_payload = await _api_get_json(
+                            client, f"/api/anime/{best_id}?lang={lang}"
+                        )
+                        if d_code == 200 and isinstance(d_payload, dict) and (d_payload.get("title") or d_payload.get("id")):
+                            api_data = d_payload
 
         if api_data is not None:
             episodes = api_data.get("episodes") if isinstance(api_data.get("episodes"), list) else []
             if not episodes and api_data.get("id"):
-                try:
-                    ep_resp = await client.get(
-                        f"{config.ANIHOME_API_BASE}/api/anime/{api_data['id']}/episodes?lang={lang}"
-                    )
-                    if ep_resp.status_code == 200:
-                        ep_payload = ep_resp.json()
-                        if isinstance(ep_payload, list):
-                            episodes = ep_payload
-                        elif isinstance(ep_payload, dict) and isinstance(ep_payload.get("episodes"), list):
-                            episodes = ep_payload["episodes"]
-                except httpx.HTTPError as exc:
-                    logger.warning("Secondary episodes fetch failed: %s", exc)
+                ep_code, ep_payload = await _api_get_json(
+                    client, f"/api/anime/{api_data['id']}/episodes?lang={lang}"
+                )
+                if ep_code == 200:
+                    if isinstance(ep_payload, list):
+                        episodes = ep_payload
+                    elif isinstance(ep_payload, dict) and isinstance(ep_payload.get("episodes"), list):
+                        episodes = ep_payload["episodes"]
 
             raw_title = str(api_data.get("title") or api_data.get("englishTitle") or slug).strip()
             title, title_season = extract_season_from_title(raw_title)
@@ -476,12 +562,11 @@ async def fetch_schedule_entries(lang: str = "hin") -> list[ScheduleEntry]:
     """Fetches AniHome's airing schedule (/api/schedule) with episode airing timestamps."""
     headers = {"User-Agent": USER_AGENT, "Accept": "application/json"}
     timeout = httpx.Timeout(config.REQUEST_TIMEOUT, connect=15.0)
-    url = f"{config.ANIHOME_API_BASE}/api/schedule?lang={lang}"
 
     async with httpx.AsyncClient(timeout=timeout, follow_redirects=True, headers=headers) as client:
-        resp = await client.get(url)
-        resp.raise_for_status()
-        payload = resp.json()
+        status_code, payload = await _api_get_json(client, f"/api/schedule?lang={lang}")
+        if status_code != 200 or not isinstance(payload, dict):
+            raise RuntimeError(f"AniHome schedule API returned HTTP {status_code}")
 
     items = payload.get("items") if isinstance(payload, dict) else []
     entries: list[ScheduleEntry] = []

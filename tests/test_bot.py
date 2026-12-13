@@ -82,6 +82,29 @@ class ScraperTests(unittest.TestCase):
         self.assertEqual(info.genres, ["Fantasy", "Romance"])
         self.assertEqual(info.status, "Airing")
 
+    def test_html_fallback_rejects_generic_spa_and_favicon(self) -> None:
+        generic_html = """
+        <!doctype html>
+        <html><head>
+        <meta property="og:title" content="AniHome - Watch Free HD Anime Online with Sub and Dub" />
+        <meta property="og:image" content="https://anime.anihome.org/favicon.jpg" />
+        </head><body><div id="root"></div></body></html>
+        """
+        with self.assertRaises(ValueError):
+            parse_html_fallback(generic_html, "https://anime.anihome.org/hin/anime/missing", "Hindi Subbed")
+
+        no_eps_html = """
+        <!doctype html>
+        <html><head>
+        <meta name="anihome-prerender" content="1" />
+        <script type="application/ld+json">
+        {"@context":"https://schema.org","@type":"TVSeries","name":"Aristocrat Season 3","image":"https://example.com/p.jpg"}
+        </script>
+        </head><body></body></html>
+        """
+        with self.assertRaises(ValueError):
+            parse_html_fallback(no_eps_html, "https://anime.anihome.org/hin/anime/aristocrat", "Hindi Subbed")
+
     def test_extract_season_from_title_variants(self) -> None:
         cases = [
             ("Black Clover Season 2", ("Black Clover", 2)),

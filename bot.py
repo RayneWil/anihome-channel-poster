@@ -35,7 +35,7 @@ from scraper import (
     parse_anihome_path,
 )
 from storage import SettingsStore, format_duration, parse_duration_seconds
-from watcher import _utc_now_iso, check_watchlist_once, wake_watcher, watch_loop
+from watcher import _utc_now_iso, check_watchlist_once, notify_owners, wake_watcher, watch_loop
 
 logger = logging.getLogger(__name__)
 
@@ -1047,8 +1047,27 @@ async def handle_callback(update: Update, context: ContextTypes.DEFAULT_TYPE) ->
             await query.message.reply_text(f"❌ Failed posting: {exc}")
 
 
+async def _send_startup_notification(app: Application) -> None:
+    store: SettingsStore = app.bot_data["store"]
+    channels = ", ".join(store.channel_ids) if store.channel_ids else "Not configured"
+    mode_label = "Auto-Post" if store.auto_post else "Preview"
+    delay_label = format_duration(store.post_delay)
+    watch_count = len(store.watched_anime)
+    msg = (
+        "🟢 <b>Bot Restarted &amp; Online!</b>\n\n"
+        f"📢 <b>Channel(s):</b> <code>{html.escape(channels)}</code>\n"
+        f"🔄 <b>Mode:</b> <code>{mode_label}</code>\n"
+        f"👀 <b>Watchlist:</b> <code>{watch_count}</code> anime\n"
+        f"⏱ <b>Post Delay:</b> <code>{html.escape(delay_label)}</code>\n"
+        f"🕒 <b>Time:</b> <code>{_utc_now_iso()}</code>"
+    )
+    kb = InlineKeyboardMarkup([[InlineKeyboardButton("🏠 Open Main Menu", callback_data="menu:home")]])
+    await notify_owners(app.bot, msg, reply_markup=kb)
+
+
 async def _on_startup(app: Application) -> None:
     app.bot_data["watch_task"] = asyncio.create_task(watch_loop(app))
+    await _send_startup_notification(app)
 
 
 async def _on_shutdown(app: Application) -> None:

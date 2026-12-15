@@ -102,7 +102,7 @@ def compute_next_wakeup_seconds(items: list[dict[str, Any]], now_ts: Optional[in
     return max(5, soonest if soonest is not None else 300)
 
 
-async def _notify_owners(bot, message_html: str) -> None:
+async def notify_owners(bot, message_html: str, reply_markup=None) -> None:
     for owner_id in config.OWNER_IDS:
         try:
             await bot.send_message(
@@ -110,6 +110,7 @@ async def _notify_owners(bot, message_html: str) -> None:
                 text=message_html,
                 parse_mode=ParseMode.HTML,
                 disable_web_page_preview=True,
+                reply_markup=reply_markup,
             )
         except Exception as exc:
             logger.warning("Failed notifying owner %s: %s", owner_id, exc)
@@ -154,7 +155,7 @@ async def _publish_and_record(
             )
             if errors:
                 msg += f"\n⚠️ <b>Partial Errors:</b> <code>{html.escape('; '.join(errors))}</code>"
-            await _notify_owners(bot, msg)
+            await notify_owners(bot, msg)
     else:
         err_text = "; ".join(errors) or "Unknown channel error"
         summary["errors"].append(f"{info.title}: {err_text}")
@@ -286,7 +287,7 @@ async def check_watchlist_once(
                                 f"📺 <b>Episode:</b> S{info.season:02d}E{info.episode:02d}\n"
                                 f"🕒 <b>Auto-Posting in:</b> <code>{format_duration(delay)}</code>"
                             )
-                            await _notify_owners(bot, msg)
+                            await notify_owners(bot, msg)
             except Exception as exc:
                 logger.warning("Watcher failed checking %s: %s", url, exc)
                 summary["errors"].append(f"{title_hint or key}: {exc}")

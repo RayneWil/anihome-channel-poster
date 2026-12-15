@@ -330,6 +330,28 @@ class ButtonAndWatcherTests(unittest.TestCase):
                 storage.SETTINGS_FILE = self._orig_settings_file
                 config.MONGO_URI = self._orig_mongo_uri
 
+    def test_startup_notification_sent_to_owner(self) -> None:
+        from types import SimpleNamespace
+        import bot as bot_mod
+
+        orig_owners = config.OWNER_IDS
+        with tempfile.TemporaryDirectory() as tmp:
+            store, storage = self._make_store(tmp)
+            try:
+                config.OWNER_IDS = [123456]
+                mock_bot = AsyncMock()
+                mock_bot.send_message = AsyncMock()
+                fake_app = SimpleNamespace(bot=mock_bot, bot_data={"store": store})
+                asyncio.run(bot_mod._send_startup_notification(fake_app))
+                mock_bot.send_message.assert_awaited_once()
+                kwargs = mock_bot.send_message.await_args.kwargs
+                self.assertEqual(kwargs["chat_id"], 123456)
+                self.assertIn("Bot Restarted", kwargs["text"])
+            finally:
+                config.OWNER_IDS = orig_owners
+                storage.SETTINGS_FILE = self._orig_settings_file
+                config.MONGO_URI = self._orig_mongo_uri
+
 
 if __name__ == "__main__":
     unittest.main()

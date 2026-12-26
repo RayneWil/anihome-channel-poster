@@ -152,10 +152,11 @@ class FormatterTests(unittest.TestCase):
             page_url="https://anime.anihome.org/hin/anime/fate-zero",
         )
         rendered = format_caption(config.DEFAULT_CAPTION_TEMPLATE, info)
-        self.assertIn("<b>Fate/Zero &lt;Special&gt; &amp; More</b>", rendered)
-        self.assertIn("<b>Season:</b> 01", rendered)
-        self.assertIn("<b>Episode:</b> 09", rendered)
-        self.assertIn("Hindi Subbed", rendered)
+        self.assertIn("<blockquote>〄 Fate/Zero &lt;Special&gt; &amp; More •</blockquote>", rendered)
+        self.assertIn("➣ Season: 01", rendered)
+        self.assertIn("➣ Episodes: 09 [ Latest Episode ]", rendered)
+        self.assertIn("➣ Genres : Action, Fantasy", rendered)
+        self.assertIn('<a href="https://t.me/DarkSoulAcademy">DαɾƙSσυʅAƈαԃҽɱყ</a>', rendered)
 
     def test_truncate_balances_tags(self) -> None:
         long_html = "<b>" + ("A" * 1100) + "</b>"

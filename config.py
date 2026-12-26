@@ -45,12 +45,16 @@ SCHEDULE_POLL_FALLBACK_SECONDS: int = max(60, int(os.getenv("SCHEDULE_POLL_FALLB
 DEFAULT_CAPTION_TEMPLATE: str = os.getenv(
     "CAPTION_TEMPLATE",
     (
-        "🎬 <b>{title}</b>\n"
-        "━━━━━━━━━━━━━━━━━━━━━━\n"
-        "📺 <b>Season:</b> {season}\n"
-        "🍿 <b>Episode:</b> {episode}\n"
-        "🎭 <b>Genres:</b> {genres}\n"
-        "🔊 <b>Language:</b> {language}\n"
-        "━━━━━━━━━━━━━━━━━━━━━━"
+        "<blockquote>〄 {title} •</blockquote>\n"
+        "<blockquote>╭━━━━━━━━━━━━━━━━━━━━━\n"
+        "➣ Season: {season}\n"
+        "➣ Episodes: {episode} [ Latest Episode ]\n"
+        "➣ Genres : {genres}\n"
+        "➣ Audio: Japanese\n"
+        "➣ Quality: Multi Quality [Hindi Sub]\n"
+        "╰━━━━━━━━━━━━━━━━━━━━━</blockquote>\n"
+        "╭━━━━━━━━━━━━━━━━━╮\n"
+        '🔥 ♡<a href="https://t.me/DarkSoulAcademy">DαɾƙSσυʅAƈαԃҽɱყ</a>✦ 🔥\n'
+        "╰━━━━━━━━━━━━━━━━━╯"
     ),
 ).replace("\\n", "\n")

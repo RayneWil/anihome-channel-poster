@@ -64,6 +64,24 @@ async def auto_detect_api_base() -> Optional[str]:
         return await discover_anihome_api_base(client)
 
 
+async def test_api_base(base_url: Optional[str] = None) -> tuple[bool, int, str]:
+    """Pings /api/anime?limit=1&lang=hin on the active Render URL and returns (ok, status_code, detail)."""
+    target = (base_url or get_api_base()).rstrip("/")
+    headers = {"User-Agent": USER_AGENT, "Accept": "application/json"}
+    timeout = httpx.Timeout(15.0, connect=10.0)
+    try:
+        async with httpx.AsyncClient(timeout=timeout, follow_redirects=True, headers=headers) as client:
+            resp = await client.get(f"{target}/api/anime?limit=1&lang=hin")
+            if resp.status_code == 200:
+                payload = resp.json()
+                total = payload.get("total") if isinstance(payload, dict) else None
+                detail = f"HTTP 200 OK ({total} anime)" if total is not None else "HTTP 200 OK"
+                return True, 200, detail
+            return False, resp.status_code, f"HTTP {resp.status_code}"
+    except Exception as exc:
+        return False, 0, str(exc)
+
+
 async def discover_anihome_api_base(client: httpx.AsyncClient) -> Optional[str]:
     """Discovers the active AniHome backend URL from the live frontend JS bundle."""
     global _RUNTIME_API_BASE

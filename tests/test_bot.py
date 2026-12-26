@@ -374,6 +374,7 @@ class ButtonAndWatcherTests(unittest.TestCase):
                 self.assertIn("anihome-guj8.onrender.com", text)
                 self.assertIn("menu:changeapi", cbs)
                 self.assertIn("menu:autodetectapi", cbs)
+                self.assertIn("menu:testapi", cbs)
                 self.assertIn("menu:resetapi", cbs)
             finally:
                 scraper.set_runtime_api_base(None)

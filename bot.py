@@ -36,6 +36,7 @@ from scraper import (
     get_api_base,
     parse_anihome_path,
     set_runtime_api_base,
+    test_api_base,
 )
 from storage import SettingsStore, format_duration, parse_duration_seconds
 from watcher import _utc_now_iso, check_watchlist_once, notify_owners, wake_watcher, watch_loop
@@ -345,14 +346,16 @@ def _build_api_menu_view(store: SettingsStore) -> tuple[str, InlineKeyboardMarku
     text = (
         "🌐 <b>AniHome Render Backend URL</b>\n\n"
         f"Current: <code>{html.escape(active_url)}</code>\n\n"
-        "Agar kabhi AniHome ka Render backend change ho, to yahan se turant update kar sakte ho "
-        "ya <b>Auto-Detect from Site</b> daba kar site se khud detect karwa sakte ho."
+        "Use the buttons below to update, auto-detect, test, or reset the backend URL:"
     )
     kb = _back_home_keyboard(
         [
-            [InlineKeyboardButton("✏️ Change Render URL", callback_data="menu:changeapi", style="primary")],
             [
-                InlineKeyboardButton("🔍 Auto-Detect from Site", callback_data="menu:autodetectapi", style="success"),
+                InlineKeyboardButton("✏️ Change URL", callback_data="menu:changeapi", style="primary"),
+                InlineKeyboardButton("🔍 Auto-Detect", callback_data="menu:autodetectapi", style="success"),
+            ],
+            [
+                InlineKeyboardButton("🩺 Test Render", callback_data="menu:testapi"),
                 InlineKeyboardButton("🔄 Reset Default", callback_data="menu:resetapi"),
             ],
         ]
@@ -1047,16 +1050,39 @@ async def _handle_menu_callback(update: Update, context: ContextTypes.DEFAULT_TY
             store.set_api_base(discovered)
             set_runtime_api_base(discovered)
             wake_watcher()
+            kb = _back_home_keyboard([[InlineKeyboardButton("🌐 Render URL", callback_data="menu:setapi")]])
             await query.edit_message_text(
                 f"✅ Auto-detected &amp; saved Render URL:\n<code>{html.escape(discovered)}</code>",
                 parse_mode=ParseMode.HTML,
-                reply_markup=_back_home_keyboard(),
+                reply_markup=kb,
             )
         else:
             await query.edit_message_text(
                 "❌ Could not auto-detect backend URL from anime.anihome.org. Try changing it manually.",
-                reply_markup=_back_home_keyboard([[InlineKeyboardButton("✏️ Change Render URL", callback_data="menu:changeapi", style="primary")]]),
+                reply_markup=_back_home_keyboard([[InlineKeyboardButton("✏️ Change URL", callback_data="menu:changeapi", style="primary")]]),
             )
+        return
+
+    if action == "testapi":
+        _clear_pending_action(context)
+        active_url = get_api_base()
+        await query.edit_message_text(f"🩺 Testing Render backend...\n<code>{html.escape(active_url)}</code>", parse_mode=ParseMode.HTML)
+        ok, _, detail = await test_api_base(active_url)
+        status_line = f"🟢 <b>Online</b> — <code>{html.escape(detail)}</code>" if ok else f"🔴 <b>Offline</b> — <code>{html.escape(detail)}</code>"
+        kb = _back_home_keyboard(
+            [
+                [
+                    InlineKeyboardButton("✏️ Change URL", callback_data="menu:changeapi", style="primary"),
+                    InlineKeyboardButton("🔍 Auto-Detect", callback_data="menu:autodetectapi", style="success"),
+                ],
+                [InlineKeyboardButton("🌐 Render Menu", callback_data="menu:setapi")],
+            ]
+        )
+        await query.edit_message_text(
+            f"🩺 <b>Render Connection Test</b>\n\nURL: <code>{html.escape(active_url)}</code>\nStatus: {status_line}",
+            parse_mode=ParseMode.HTML,
+            reply_markup=kb,
+        )
         return
 
     if action == "resetapi":
@@ -1064,10 +1090,11 @@ async def _handle_menu_callback(update: Update, context: ContextTypes.DEFAULT_TY
         reset_url = store.reset_api_base()
         set_runtime_api_base(reset_url)
         wake_watcher()
+        kb = _back_home_keyboard([[InlineKeyboardButton("🌐 Render URL", callback_data="menu:setapi")]])
         await query.edit_message_text(
             f"🔄 Reset Render URL to default:\n<code>{html.escape(reset_url)}</code>",
             parse_mode=ParseMode.HTML,
-            reply_markup=_back_home_keyboard(),
+            reply_markup=kb,
         )
         return
 

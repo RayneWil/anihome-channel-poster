@@ -49,6 +49,21 @@ def get_api_base() -> str:
     return (_RUNTIME_API_BASE or config.ANIHOME_API_BASE).rstrip("/")
 
 
+def set_runtime_api_base(url: Optional[str]) -> None:
+    """Sets the active backend API base URL in memory."""
+    global _RUNTIME_API_BASE
+    cleaned = (url or "").strip().rstrip("/")
+    _RUNTIME_API_BASE = cleaned or None
+
+
+async def auto_detect_api_base() -> Optional[str]:
+    """Fetches AniHome's live frontend bundle and returns the active Render backend URL."""
+    headers = {"User-Agent": USER_AGENT, "Accept": "text/html,application/javascript"}
+    timeout = httpx.Timeout(config.REQUEST_TIMEOUT, connect=15.0)
+    async with httpx.AsyncClient(timeout=timeout, follow_redirects=True, headers=headers) as client:
+        return await discover_anihome_api_base(client)
+
+
 async def discover_anihome_api_base(client: httpx.AsyncClient) -> Optional[str]:
     """Discovers the active AniHome backend URL from the live frontend JS bundle."""
     global _RUNTIME_API_BASE

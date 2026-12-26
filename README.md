@@ -55,6 +55,7 @@ Built for **Render** free-tier deployment out of the box (includes an HTTP `/hea
 | `/resettemplate` | Reset caption template back to default |
 | `/setbutton <text>` | Change the inline button label (default: `Watch Now`) |
 | `/setchannel <id>` | Update target channel ID(s) |
+| `/setrender <url>` | View, change, or auto-detect the AniHome Render backend URL |
 | `/mode` | Toggle between **Auto-Post** and **Preview & Confirm** |
 | `/post <url>` | Fetch and post an AniHome link |
 | `/preview <url>` | Preview the poster, caption, and button before posting |

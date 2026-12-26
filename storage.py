@@ -96,6 +96,7 @@ class SettingsStore:
             "auto_post": config.AUTO_POST_DEFAULT,
             "button_style_index": 0,
             "post_delay": config.POST_DELAY_SECONDS,
+            "api_base": config.ANIHOME_API_BASE,
             "watched_anime": [],
         }
 
@@ -107,6 +108,7 @@ class SettingsStore:
             "auto_post",
             "button_style_index",
             "post_delay",
+            "api_base",
             "watched_anime",
         )
         for key in keys:
@@ -220,6 +222,24 @@ class SettingsStore:
         self._data["post_delay"] = clamped
         self._save()
         return clamped
+
+    @property
+    def api_base(self) -> str:
+        raw = str(self._data.get("api_base") or config.ANIHOME_API_BASE).strip()
+        return raw.rstrip("/") or config.ANIHOME_API_BASE
+
+    def set_api_base(self, url: str) -> str:
+        cleaned = (url or "").strip().rstrip("/")
+        if not cleaned.startswith(("http://", "https://")):
+            raise ValueError("Render URL must start with https:// or http://")
+        self._data["api_base"] = cleaned
+        self._save()
+        return cleaned
+
+    def reset_api_base(self) -> str:
+        self._data["api_base"] = config.ANIHOME_API_BASE
+        self._save()
+        return self.api_base
 
     @property
     def watched_anime(self) -> list[dict[str, Any]]:

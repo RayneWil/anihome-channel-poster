@@ -320,6 +320,7 @@ class ButtonAndWatcherTests(unittest.TestCase):
                 self.assertIn("menu:watchlist", all_callbacks)
                 self.assertIn("menu:setcaption", all_callbacks)
                 self.assertIn("menu:togglemode", all_callbacks)
+                self.assertIn("menu:setapi", all_callbacks)
 
                 wl_text, wl_kb = bot_mod._build_watchlist_view(store)
                 wl_callbacks = [b.callback_data for row in wl_kb.inline_keyboard for b in row]
@@ -349,6 +350,32 @@ class ButtonAndWatcherTests(unittest.TestCase):
                 self.assertIn("Bot Restarted", kwargs["text"])
             finally:
                 config.OWNER_IDS = orig_owners
+                storage.SETTINGS_FILE = self._orig_settings_file
+                config.MONGO_URI = self._orig_mongo_uri
+
+    def test_render_api_base_persistence_and_menu(self) -> None:
+        import bot as bot_mod
+        import scraper
+
+        with tempfile.TemporaryDirectory() as tmp:
+            store, storage = self._make_store(tmp)
+            try:
+                updated = store.set_api_base("https://anihome-guj8.onrender.com/")
+                self.assertEqual(updated, "https://anihome-guj8.onrender.com")
+                scraper.set_runtime_api_base(updated)
+                self.assertEqual(scraper.get_api_base(), "https://anihome-guj8.onrender.com")
+
+                with self.assertRaises(ValueError):
+                    store.set_api_base("not-a-url")
+
+                text, kb = bot_mod._build_api_menu_view(store)
+                cbs = [b.callback_data for row in kb.inline_keyboard for b in row]
+                self.assertIn("anihome-guj8.onrender.com", text)
+                self.assertIn("menu:changeapi", cbs)
+                self.assertIn("menu:autodetectapi", cbs)
+                self.assertIn("menu:resetapi", cbs)
+            finally:
+                scraper.set_runtime_api_base(None)
                 storage.SETTINGS_FILE = self._orig_settings_file
                 config.MONGO_URI = self._orig_mongo_uri
 

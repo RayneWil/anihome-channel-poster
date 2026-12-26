@@ -27,12 +27,15 @@ from publisher import (
 )
 from scraper import (
     AnimeInfo,
+    auto_detect_api_base,
     extract_anihome_url,
     extract_overrides,
     fetch_anime_info,
     fetch_schedule_entries,
     find_schedule_for_anime,
+    get_api_base,
     parse_anihome_path,
+    set_runtime_api_base,
 )
 from storage import SettingsStore, format_duration, parse_duration_seconds
 from watcher import _utc_now_iso, check_watchlist_once, notify_owners, wake_watcher, watch_loop
@@ -86,6 +89,7 @@ def build_main_menu_text(store: SettingsStore) -> str:
     next_color = STYLE_LABELS.get(store.peek_button_style(), "Blue")
     watch_count = len(store.watched_anime)
     delay_label = format_duration(store.post_delay)
+    active_api = get_api_base()
     return (
         "⚡ <b>AniHome Channel Poster Bot</b>\n\n"
         "Use the buttons below to manage everything without typing commands, "
@@ -94,7 +98,8 @@ def build_main_menu_text(store: SettingsStore) -> str:
         f"🔘 <b>Button:</b> <code>{html.escape(store.button_text)}</code> (Next color: <b>{next_color}</b>)\n"
         f"🔄 <b>Post Mode:</b> <code>{mode_label}</code>\n"
         f"👀 <b>Watchlist:</b> <code>{watch_count}</code> anime (schedule-synced)\n"
-        f"⏱ <b>Post Delay:</b> <code>{html.escape(delay_label)}</code> after episode detected"
+        f"⏱ <b>Post Delay:</b> <code>{html.escape(delay_label)}</code> after episode detected\n"
+        f"🌐 <b>Render URL:</b> <code>{html.escape(active_api)}</code>"
     )
 
 
@@ -125,6 +130,7 @@ def build_main_menu_keyboard(store: SettingsStore) -> InlineKeyboardMarkup:
                 InlineKeyboardButton(f"⏱ Post Delay ({delay_label})", callback_data="menu:setdelay"),
             ],
             [
+                InlineKeyboardButton("🌐 Render URL", callback_data="menu:setapi"),
                 InlineKeyboardButton("❓ Help & Placeholders", callback_data="menu:help"),
             ],
         ]
@@ -329,6 +335,52 @@ async def cmd_set_button(update: Update, context: ContextTypes.DEFAULT_TYPE) -> 
     store.set_button_text(text)
     await update.effective_message.reply_text(
         f"✅ Button text updated to: <code>{html.escape(text)}</code>",
+        parse_mode=ParseMode.HTML,
+        reply_markup=_back_home_keyboard(),
+    )
+
+
+def _build_api_menu_view(store: SettingsStore) -> tuple[str, InlineKeyboardMarkup]:
+    active_url = get_api_base()
+    text = (
+        "🌐 <b>AniHome Render Backend URL</b>\n\n"
+        f"Current: <code>{html.escape(active_url)}</code>\n\n"
+        "Agar kabhi AniHome ka Render backend change ho, to yahan se turant update kar sakte ho "
+        "ya <b>Auto-Detect from Site</b> daba kar site se khud detect karwa sakte ho."
+    )
+    kb = _back_home_keyboard(
+        [
+            [InlineKeyboardButton("✏️ Change Render URL", callback_data="menu:changeapi", style="primary")],
+            [
+                InlineKeyboardButton("🔍 Auto-Detect from Site", callback_data="menu:autodetectapi", style="success"),
+                InlineKeyboardButton("🔄 Reset Default", callback_data="menu:resetapi"),
+            ],
+        ]
+    )
+    return text, kb
+
+
+async def cmd_set_api(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    if await _reject_if_not_owner(update):
+        return
+    _clear_pending_action(context)
+    store: SettingsStore = context.bot_data["store"]
+    raw = " ".join(context.args).strip()
+    if not raw:
+        text, kb = _build_api_menu_view(store)
+        await update.effective_message.reply_text(text, parse_mode=ParseMode.HTML, reply_markup=kb)
+        return
+
+    try:
+        updated = store.set_api_base(raw)
+        set_runtime_api_base(updated)
+        wake_watcher()
+    except ValueError as exc:
+        await update.effective_message.reply_text(f"❌ {exc}", reply_markup=_back_home_keyboard())
+        return
+
+    await update.effective_message.reply_text(
+        f"✅ Render backend URL updated to:\n<code>{html.escape(updated)}</code>",
         parse_mode=ParseMode.HTML,
         reply_markup=_back_home_keyboard(),
     )
@@ -769,6 +821,26 @@ async def handle_text_message(update: Update, context: ContextTypes.DEFAULT_TYPE
         )
         return
 
+    if pending == "setapi":
+        try:
+            updated = store.set_api_base(text)
+        except ValueError:
+            await msg.reply_text(
+                "❌ Please send a valid URL starting with <code>https://</code> (e.g. <code>https://anihome-guj8.onrender.com</code>).",
+                parse_mode=ParseMode.HTML,
+                reply_markup=_back_home_keyboard(),
+            )
+            return
+        _clear_pending_action(context)
+        set_runtime_api_base(updated)
+        wake_watcher()
+        await msg.reply_text(
+            f"✅ Render backend URL updated to:\n<code>{html.escape(updated)}</code>",
+            parse_mode=ParseMode.HTML,
+            reply_markup=_back_home_keyboard(),
+        )
+        return
+
     if pending == "watch":
         _clear_pending_action(context)
         await _add_to_watchlist(update, context, text)
@@ -949,6 +1021,56 @@ async def _handle_menu_callback(update: Update, context: ContextTypes.DEFAULT_TY
         )
         return
 
+    if action == "setapi":
+        _clear_pending_action(context)
+        text, kb = _build_api_menu_view(store)
+        await query.edit_message_text(text, parse_mode=ParseMode.HTML, reply_markup=kb)
+        return
+
+    if action == "changeapi":
+        if context.user_data is not None:
+            context.user_data["pending_action"] = "setapi"
+        await query.edit_message_text(
+            "✏️ <b>Change AniHome Render Backend URL</b>\n\n"
+            f"Current: <code>{html.escape(get_api_base())}</code>\n\n"
+            "Send the new Render backend URL now (e.g. <code>https://anihome-guj8.onrender.com</code>).",
+            parse_mode=ParseMode.HTML,
+            reply_markup=_back_home_keyboard(),
+        )
+        return
+
+    if action == "autodetectapi":
+        _clear_pending_action(context)
+        await query.edit_message_text("🔍 Detecting active Render backend URL from anime.anihome.org...")
+        discovered = await auto_detect_api_base()
+        if discovered:
+            store.set_api_base(discovered)
+            set_runtime_api_base(discovered)
+            wake_watcher()
+            await query.edit_message_text(
+                f"✅ Auto-detected &amp; saved Render URL:\n<code>{html.escape(discovered)}</code>",
+                parse_mode=ParseMode.HTML,
+                reply_markup=_back_home_keyboard(),
+            )
+        else:
+            await query.edit_message_text(
+                "❌ Could not auto-detect backend URL from anime.anihome.org. Try changing it manually.",
+                reply_markup=_back_home_keyboard([[InlineKeyboardButton("✏️ Change Render URL", callback_data="menu:changeapi", style="primary")]]),
+            )
+        return
+
+    if action == "resetapi":
+        _clear_pending_action(context)
+        reset_url = store.reset_api_base()
+        set_runtime_api_base(reset_url)
+        wake_watcher()
+        await query.edit_message_text(
+            f"🔄 Reset Render URL to default:\n<code>{html.escape(reset_url)}</code>",
+            parse_mode=ParseMode.HTML,
+            reply_markup=_back_home_keyboard(),
+        )
+        return
+
     if action == "help":
         _clear_pending_action(context)
         await query.edit_message_text(_help_text(), parse_mode=ParseMode.HTML, reply_markup=_back_home_keyboard())
@@ -1059,6 +1181,7 @@ async def _send_startup_notification(app: Application) -> None:
         f"🔄 <b>Mode:</b> <code>{mode_label}</code>\n"
         f"👀 <b>Watchlist:</b> <code>{watch_count}</code> anime\n"
         f"⏱ <b>Post Delay:</b> <code>{html.escape(delay_label)}</code>\n"
+        f"🌐 <b>Render URL:</b> <code>{html.escape(get_api_base())}</code>\n"
         f"🕒 <b>Time:</b> <code>{_utc_now_iso()}</code>"
     )
     kb = InlineKeyboardMarkup([[InlineKeyboardButton("🏠 Open Main Menu", callback_data="menu:home")]])
@@ -1086,6 +1209,8 @@ def build_application(store: SettingsStore) -> Application:
     if not config.OWNER_IDS:
         raise RuntimeError("OWNER_ID is missing. Please set OWNER_ID so only you can use the bot.")
 
+    set_runtime_api_base(store.api_base)
+
     app = (
         Application.builder()
         .token(config.BOT_TOKEN)
@@ -1102,6 +1227,7 @@ def build_application(store: SettingsStore) -> Application:
     app.add_handler(CommandHandler("resettemplate", cmd_reset_template))
     app.add_handler(CommandHandler("setbutton", cmd_set_button))
     app.add_handler(CommandHandler("setchannel", cmd_set_channel))
+    app.add_handler(CommandHandler(["setapi", "setrender"], cmd_set_api))
     app.add_handler(CommandHandler("mode", cmd_mode))
     app.add_handler(CommandHandler("post", cmd_post))
     app.add_handler(CommandHandler("preview", cmd_preview))
